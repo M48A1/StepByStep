@@ -30,10 +30,13 @@ bash <(curl -Ls https://raw.githubusercontent.com/M48A1/StepByStep/refs/heads/ma
 bash <(curl -Ls https://raw.githubusercontent.com/M48A1/StepByStep/refs/heads/main/snell.sh)
 ```
 
-也可以下载后直接运行：
+
+
+## Nowhere
+
+在 Linux VPS 上以 root 执行，首次进入中文 Anywhere 安装向导。已有配置时再次运行会打开管理菜单。
 
 ```bash
-wget -O snell.sh https://raw.githubusercontent.com/M48A1/StepByStep/refs/heads/main/snell.sh && chmod +x snell.sh && ./snell.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/M48A1/StepByStep/refs/heads/main/nowhere.sh)
 ```
 
-安装后输入 `snell` 打开管理菜单，直接显示版本、运行状态、开机启动、监听地址、节点地址和网络模式。选择 `8` 查看 Surge 节点，也可运行 `snell info`。
