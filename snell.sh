@@ -26,7 +26,7 @@ snell_main() {
 snell                 启动服务
 snell menu            打开管理菜单
 snell start|stop|restart|status|logs
-snell info            查看 Surge 节点（包含密钥）
+snell info            查看 snell:// 节点和 Surge 配置（包含密钥）
 snell update          重装或切换脚本支持的版本，保留配置
 snell uninstall       确认后删除本脚本安装的服务、配置和命令
 HELP
@@ -416,26 +416,58 @@ UNIT
     '
   }
 
+  # 按字节编码 URI 中的密钥，防止 @、#、? 等字符改变链接结构。
+  uri_encode() {
+    local LC_ALL=C text=$1 i char byte
+    for ((i=0; i<${#text}; i++)); do
+      char=${text:i:1}
+      case $char in
+        [a-zA-Z0-9._~-]) printf '%s' "$char" ;;
+        *) printf -v byte '%d' "'$char"; printf '%%%02X' "$((byte & 255))" ;;
+      esac
+    done
+  }
+
   show_node() {
     local listen version host key option setting extra=''
+    local name=${SNELL_NAME:-SIN} reuse=true tfo=true family=ipv4 mode query port
     listen=$(value listen)
     version=$(installed_version)
     key=$(value psk)
     [[ -n $key && -n $listen && -n $version ]] || die '节点配置不完整，请检查服务配置。'
     host=$(node_host) || host=YOUR_SERVER_IP
+    port=${listen##*:}
+    [[ $name =~ ^[a-zA-Z0-9._-]+$ ]] || name=SIN
+    if [[ $host == *:* ]]; then family=ipv6; fi
     if (( legacy )); then
       for option in tfo reuse; do
         setting=$(value "$option" "$legacy_client")
-        case $setting in true|false) extra+=", $option=$setting" ;; esac
+        case $setting in
+          true|false) printf -v "$option" '%s' "$setting"; extra+=", $option=$setting" ;;
+        esac
       done
       case $(value network "$legacy_client") in
-        ipv4) extra+=', ip-version=v4-only' ;;
-        ipv6) extra+=', ip-version=v6-only' ;;
+        ipv4) family=ipv4; extra+=', ip-version=v4-only' ;;
+        ipv6) family=ipv6; extra+=', ip-version=v6-only' ;;
       esac
-      if [[ $version == 6.* && $(value mode) == unshaped ]]; then extra+=', mode=unshaped'; fi
     fi
-    echo 'Surge 节点（包含密钥，请勿公开）。复制下一行到 [Proxy] 区域。'
-    printf 'Snell = snell, %s, %s, psk=%s, version=%s%s\n' "$host" "${listen##*:}" "$key" "${version%%.*}" "$extra"
+    query="version=${version%%.*}"
+    if [[ $version == 6.* ]]; then
+      mode=$(value mode)
+      case $mode in
+        unshaped) extra+=', mode=unshaped' ;;
+        ''|default) mode=default ;;
+        *) die '无法生成节点，请检查 Snell v6 的 mode 设置。' ;;
+      esac
+      query+="&mode=$mode"
+    fi
+    query+="&reuse=$reuse&tfo=$tfo&ecn=true&udp-relay=true"
+    echo '以下两种格式包含相同的密钥，请勿公开。'
+    echo 'Snell 节点'
+    printf '%s = snell://%s@%s:%s?%s#%s, ip-version=%s, block-quic=true\n' \
+      "$name" "$(uri_encode "$key")" "$host" "$port" "$query" "$name" "$family"
+    echo 'Surge [Proxy] 配置'
+    printf 'Snell = snell, %s, %s, psk=%s, version=%s%s\n' "$host" "$port" "$key" "${version%%.*}" "$extra"
     if [[ $host == YOUR_SERVER_IP ]]; then
       echo '请将 YOUR_SERVER_IP 替换为服务器公网 IPv4 或域名。'
     fi
