@@ -22,7 +22,7 @@ snell_main() {
 
   usage() {
     cat <<'HELP'
-首次安装：以 root 运行 bash snell.sh，按提示选择版本和端口。
+安装：以 root 运行 bash snell.sh。发现旧文件时可选择保留，或删除后全新安装。
 snell                 启动服务
 snell menu            打开管理菜单
 snell start|stop|restart|status|logs
@@ -53,15 +53,105 @@ HELP
     (( legacy )) || { [[ -f $unit && ! -L $unit ]] && grep -Fxq "$marker" "$unit"; }
   }
 
+  known_manager() {
+    # 兼容新版、旧版管理器及仓库最初的 591 字节启动脚本。
+    [[ -f $manager && ! -L $manager ]] || return 1
+    case $(sed -n '2p;2q' "$manager") in
+      "$marker") return 0 ;;
+      '# snell-manager-managed') [[ $legacy == 1 || ${1:-} == cleanup ]]; return ;;
+    esac
+    [[ $(sha256sum "$manager" | cut -d' ' -f1) == 9d9046109a86a833a481e659c1858e3dd838795e6577950439f3836a091a19dc ]]
+  }
+
+  # 没有服务文件能确认用途时，只允许删除已核对过的官方可执行文件。
+  known_server_binary() {
+    case $(sha256sum "$bin" | cut -d' ' -f1) in
+      5b2e221f2c6e29b1db8e47053e1221be29d5627da807cb932b089f514a3609f0|\
+      c9e1cc1f1a86e7d2958f2bc41ff9dc668edf479455a651ea05c6db2c18cd2e4e|\
+      d981b8ab95a38d57ca5544bf8b5d67da57955209b5edb2d8842a0ed5e21a1701|\
+      27d8bead8dd7a33f2207b58c7bb6b4c274f67f537b621dcbee7112ffd22e23e6|\
+      316c924cb2f7bea75278303265cf004c66379244e101c64ab672a1c987bf8041|\
+      0c0ead54d5a94efddf04a159576e38b90b1723a2b8195a9b87ca270dc7491e55) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+
+  # 仅检查安装位置，不递归搜索或清空包含 snell 字样的目录。
+  prompt_cleanup() {
+    local path answer state
+    local tfo=/etc/sysctl.d/99-snell-tfo.conf
+    local -a found=()
+    [[ ! -L $dir && ( ! -e $dir || -d $dir ) ]] || die "配置目录异常，已保留 $dir"
+    for path in "$manager" "$unit" "$bin" "$conf" "$meta" "$legacy_client" \
+                "$dir/config.conf" "$dir/ver.txt" "$tfo"; do
+      [[ -e $path || -L $path ]] || continue
+      [[ -f $path && ! -L $path ]] || die "路径不是普通文件，已保留 $path"
+      case $path in
+        "$manager") known_manager cleanup || die "无法确认 $manager 属于 Snell，已取消清理。" ;;
+        "$unit")
+          grep -Fxq "$marker" "$unit" ||
+            grep -Fxq "ExecStart=$bin -c %d/snell.conf" "$unit" ||
+            grep -Fxq "ExecStart=$bin -c $dir/config.conf" "$unit" ||
+            die "无法确认服务来源，已保留 $unit" ;;
+        "$bin")
+          [[ -f $unit ]] || known_server_binary || die "未识别到 Snell 服务端程序，已保留 $bin" ;;
+        "$meta"|"$dir/ver.txt")
+          grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.-]*$' "$path" || die "未识别到版本信息，已保留 $path" ;;
+        "$legacy_client")
+          [[ -n $(value host "$path") ]] || die "未识别到客户端配置，已保留 $path" ;;
+        "$conf"|"$dir/config.conf")
+          grep -Fxq '[snell-server]' "$path" || die "未识别到 Snell 配置，已保留 $path" ;;
+        "$tfo")
+          grep -Fxq '# Created by snell.sh' "$path" || die "无法确认系统设置来源，已保留 $path" ;;
+      esac
+      found+=("$path")
+    done
+    if [[ -d $dir ]]; then
+      for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [[ -e $path || -L $path ]] || continue
+        case $path in
+          "$conf"|"$meta"|"$legacy_client"|"$dir/config.conf"|"$dir/ver.txt") ;;
+          *) die "发现其他配置文件 $path，已取消清理，请先检查。" ;;
+        esac
+      done
+      found+=("$dir")
+    fi
+    (( ${#found[@]} )) || return 0
+    printf '\n检测到以下 Snell 文件或目录：\n' >&2
+    printf '  %s\n' "${found[@]}" >&2
+    echo '删除会停止现有服务并清除上列文件（含配置和密钥），无法撤销。' >&2
+    read -rp '是否删除并全新安装 Snell？[y/N] ' answer || { action=quit; return; }
+    case $answer in
+      y|Y|yes|YES) ;;
+      *)
+        echo '已保留现有文件。'
+        if managed; then action=menu; else action=quit; fi
+        return ;;
+    esac
+
+    [[ ! -e ${unit}.d && ! -L ${unit}.d ]] || die "检测到自定义服务配置 ${unit}.d，已取消清理。"
+    if [[ -f $unit ]]; then
+      systemctl disable --now "$service"
+    else
+      state=$(systemctl show -p LoadState --value "$service")
+      [[ $state == not-found ]] || die '发现由其他位置管理的 Snell 服务，已取消清理。'
+    fi
+    for path in "${found[@]}"; do
+      if [[ $path == "$dir" ]]; then rmdir -- "$dir"; else rm -f -- "$path"; fi
+    done
+    systemctl daemon-reload
+    legacy=0
+    action=install
+    echo '旧文件已删除，开始全新安装。'
+  }
+
   check_paths() {
     local path
     for path in "$dir" "${files[@]}"; do
       [[ ! -L $path ]] || die "拒绝操作符号链接 $path"
     done
-    if [[ -e $manager && $legacy == 0 ]]; then
-      # 兼容仓库旧版 591 字节的启动脚本，其他同名程序不覆盖。
-      [[ -f $manager ]] && { grep -Fxq "$marker" "$manager" ||
-        [[ $(sha256sum "$manager" | cut -d' ' -f1) == 9d9046109a86a833a481e659c1858e3dd838795e6577950439f3836a091a19dc ]]; } ||
+    if [[ -e $manager ]]; then
+      known_manager ||
         die "$manager 已存在，未识别到完整的本仓库安装。请检查现有服务和配置，未覆盖任何文件。"
     fi
     if managed; then
@@ -382,8 +472,13 @@ UNIT
   flock -n 9 || die '另一个 Snell 操作正在进行。'
   if legacy_install; then
     legacy=1
-    files+=("$meta" "$legacy_client")
   fi
+  # 只在交互运行安装入口时提问，日常管理命令和流水线不会触发清理。
+  if [[ -t 0 && ( -z $action || $action == install ) ]]; then
+    prompt_cleanup
+    if [[ $action == quit ]]; then return 0; fi
+  fi
+  if (( legacy )); then files+=("$meta" "$legacy_client"); fi
   if [[ -z $action ]]; then
     if managed; then action=menu; else action=install; fi
   fi
