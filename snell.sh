@@ -14,7 +14,8 @@ snell_main() {
   readonly marker='# Managed by M48A1/StepByStep snell.sh'
   readonly meta=$dir/installer-version
   readonly legacy_client=$dir/client-options.conf
-  files=("$bin" "$unit" "$conf" "$manager")
+  readonly name_file=$dir/node-name
+  files=("$bin" "$unit" "$conf" "$manager" "$name_file")
   legacy=0
   work='' changing=0 was_active=0 was_enabled=0 fresh=0
 
@@ -23,6 +24,7 @@ snell_main() {
   usage() {
     cat <<'HELP'
 安装：以 root 运行 bash snell.sh。发现旧文件时可选择保留，或删除后全新安装。
+节点名称：安装时输入，回车默认 SIN。也可通过 SNELL_NAME 指定。
 snell                 启动服务
 snell menu            打开管理菜单
 snell start|stop|restart|status|logs
@@ -82,7 +84,7 @@ HELP
     local tfo=/etc/sysctl.d/99-snell-tfo.conf
     local -a found=()
     [[ ! -L $dir && ( ! -e $dir || -d $dir ) ]] || die "配置目录异常，已保留 $dir"
-    for path in "$manager" "$unit" "$bin" "$conf" "$meta" "$legacy_client" \
+    for path in "$manager" "$unit" "$bin" "$conf" "$meta" "$legacy_client" "$name_file" \
                 "$dir/config.conf" "$dir/ver.txt" "$tfo"; do
       [[ -e $path || -L $path ]] || continue
       [[ -f $path && ! -L $path ]] || die "路径不是普通文件，已保留 $path"
@@ -110,7 +112,7 @@ HELP
       for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
         [[ -e $path || -L $path ]] || continue
         case $path in
-          "$conf"|"$meta"|"$legacy_client"|"$dir/config.conf"|"$dir/ver.txt") ;;
+          "$conf"|"$meta"|"$legacy_client"|"$name_file"|"$dir/config.conf"|"$dir/ver.txt") ;;
           *) die "发现其他配置文件 $path，已取消清理，请先检查。" ;;
         esac
       done
@@ -289,8 +291,14 @@ UNIT
     echo 'Snell 服务正在运行。'
   }
 
+  valid_name() {
+    [[ -n $1 && $1 != [[:space:]]* && $1 != *[[:space:]] &&
+       $1 != *[[:cntrl:]]* && $1 != *[,=#\;]* && $1 != \[* ]]
+  }
+
   install_server() {
     local version=${SNELL_VERSION:-} port=${SNELL_PORT:-} path sockets default_version=5.0.1
+    local name=${SNELL_NAME:-}
     check_paths
     if (( ! fresh )) && [[ $1 == install ]]; then
       echo 'Snell 已安装，运行 snell menu 管理服务或 snell update 切换版本。'
@@ -302,6 +310,17 @@ UNIT
     [[ $systemd_version =~ ^[0-9]+$ ]] && (( systemd_version >= 247 )) ||
       die '需要 systemd 247 或更新版本。'
     getconf GNU_LIBC_VERSION >/dev/null 2>&1 || die '需要使用 glibc 的 Linux 系统。'
+    if (( fresh )); then
+      if [[ -z $name && -t 0 ]]; then
+        while true; do
+          read -rp '请输入节点名称 [SIN]：' name || die '未读取到节点名称。'
+          valid_name "${name:-SIN}" && break
+          echo '名称不能以 [ 开头，不能含首尾空白、控制字符或 , = # ;。请重新输入。' >&2
+        done
+      fi
+      name=${name:-SIN}
+    fi
+    [[ -z $name ]] || valid_name "$name" || die 'SNELL_NAME 格式无效。'
     if [[ -z $version ]]; then
       read -rp "选择版本 1) 5.0.1  2) 6.0.0（测试版） [$default_version]：" version || die '未读取到版本。'
       version=${version:-$default_version}
@@ -358,6 +377,7 @@ UNIT
       psk=$(openssl rand -hex 16)
       [[ $psk =~ ^[0-9a-f]{32}$ ]] || die '随机密钥生成失败。'
       mkdir -m 700 "$dir"
+      printf '%s\n' "$name" > "$name_file"
       printf '[snell-server]\nlisten = 0.0.0.0:%s\npsk = %s\n' "$port" "$psk" > "$conf"
     fi
     mkdir -p -m 755 /usr/local/bin
@@ -416,7 +436,7 @@ UNIT
     '
   }
 
-  # 按字节编码 URI 中的密钥，防止 @、#、? 等字符改变链接结构。
+  # 按字节编码 URI 中的密钥和节点名称。
   uri_encode() {
     local LC_ALL=C text=$1 i char byte
     for ((i=0; i<${#text}; i++)); do
@@ -430,14 +450,16 @@ UNIT
 
   show_node() {
     local listen version host key option setting extra=''
-    local name=${SNELL_NAME:-SIN} reuse=true tfo=true family=ipv4 mode query port
+    local name=${SNELL_NAME:-} reuse=true tfo=true family=ipv4 mode query port
     listen=$(value listen)
     version=$(installed_version)
     key=$(value psk)
     [[ -n $key && -n $listen && -n $version ]] || die '节点配置不完整，请检查服务配置。'
     host=$(node_host) || host=YOUR_SERVER_IP
     port=${listen##*:}
-    [[ $name =~ ^[a-zA-Z0-9._-]+$ ]] || name=SIN
+    if [[ -z $name && -f $name_file && ! -L $name_file ]]; then name=$(<"$name_file"); fi
+    name=${name:-SIN}
+    valid_name "$name" || die '节点名称格式无效。'
     if [[ $host == *:* ]]; then family=ipv6; fi
     if (( legacy )); then
       for option in tfo reuse; do
@@ -465,9 +487,9 @@ UNIT
     echo '以下两种格式包含相同的密钥，请勿公开。'
     echo 'Snell 节点'
     printf '%s = snell://%s@%s:%s?%s#%s, ip-version=%s, block-quic=true\n' \
-      "$name" "$(uri_encode "$key")" "$host" "$port" "$query" "$name" "$family"
+      "$name" "$(uri_encode "$key")" "$host" "$port" "$query" "$(uri_encode "$name")" "$family"
     echo 'Surge [Proxy] 配置'
-    printf 'Snell = snell, %s, %s, psk=%s, version=%s%s\n' "$host" "$port" "$key" "${version%%.*}" "$extra"
+    printf '%s = snell, %s, %s, psk=%s, version=%s%s\n' "$name" "$host" "$port" "$key" "${version%%.*}" "$extra"
     if [[ $host == YOUR_SERVER_IP ]]; then
       echo '请将 YOUR_SERVER_IP 替换为服务器公网 IPv4 或域名。'
     fi
