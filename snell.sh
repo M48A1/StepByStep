@@ -296,9 +296,81 @@ UNIT
        $1 != *[[:cntrl:]]* && $1 != *[,=#\;]* && $1 != \[* ]]
   }
 
+  # 第三个参数是默认选项序号，选项值只从给定列表中取。
+  choose_option() {
+    local dest=$1 title=$2 default=$3 answer i
+    shift 3
+    while true; do
+      printf '%s  ' "$title" >&2
+      for ((i=1; i<=$#; i++)); do printf '%s) %s  ' "$i" "${!i}" >&2; done
+      read -rp "[$default]：" answer || die '输入已结束。'
+      answer=${answer:-$default}
+      if [[ $answer =~ ^[1-9]$ ]] && (( answer <= $# )); then
+        printf -v "$dest" '%s' "${!answer}"
+        return
+      fi
+      echo "请选择 1 到 $#。" >&2
+    done
+  }
+
+  ask_server_options() {
+    local input
+    while true; do
+      IFS= read -rsp '请输入 PSK（16–255 位字母、数字、_ 或 -，回车随机生成，不回显）：' psk || die '输入已结束。'
+      echo >&2
+      [[ -z $psk || $psk =~ ^[a-zA-Z0-9_-]{16,255}$ ]] && break
+      echo '密钥格式无效，请重新输入。' >&2
+    done
+    if [[ $version == 5.* ]]; then
+      choose_option obfs 'v5 混淆方式' 3 tls http off
+      if [[ $obfs != off ]]; then
+        while true; do
+          read -rp '请输入混淆域名（不含协议和端口）：' obfs_host || die '输入已结束。'
+          [[ $obfs_host =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$ ]] && break
+          echo '域名无效，请重新输入。' >&2
+        done
+      fi
+      choose_option ipv6 'v5 启用 IPv6 解析' 2 true false
+    fi
+    choose_option tfo '启用 TCP Fast Open（需内核支持）' 1 true false
+    while true; do
+      read -rp 'DNS 服务器（多个 IP 用英文逗号隔开，回车使用系统 DNS）：' input || die '输入已结束。'
+      [[ -n $input ]] || break
+      if ! command -v python3 >/dev/null; then
+        echo '校验自定义 DNS 需要 python3，请先安装或回车使用系统 DNS。' >&2
+      elif dns=$(python3 -c '
+import ipaddress, sys
+try:
+    print(",".join(str(ipaddress.ip_address(s.strip())) for s in sys.argv[1].split(",")))
+except ValueError:
+    sys.exit(1)
+' "$input"); then
+        break
+      else
+        echo 'DNS 地址无效，请输入 IPv4 或 IPv6 地址。' >&2
+      fi
+    done
+    if [[ $version == 6.* ]]; then
+      choose_option preference 'v6 DNS 地址偏好' 1 default prefer-ipv4 prefer-ipv6 ipv4-only ipv6-only
+      choose_option mode 'v6 传输模式（均加密）' 1 default unshaped
+    fi
+  }
+
+  write_config() {
+    printf '[snell-server]\nlisten = 0.0.0.0:%s\npsk = %s\ntfo = %s\n' "$port" "$psk" "$tfo"
+    if [[ -n $dns ]]; then printf 'dns = %s\n' "$dns"; fi
+    if [[ $version == 5.* ]]; then
+      printf 'ipv6 = %s\nobfs = %s\n' "$ipv6" "$obfs"
+      if [[ $obfs != off ]]; then printf 'obfs-host = %s\n' "$obfs_host"; fi
+    else
+      printf 'dns-ip-preference = %s\nmode = %s\n' "$preference" "$mode"
+    fi
+  }
+
   install_server() {
     local version=${SNELL_VERSION:-} port=${SNELL_PORT:-} path sockets default_version=5.0.1
     local name=${SNELL_NAME:-}
+    local psk='' dns='' tfo=true ipv6=false obfs=off obfs_host='' preference=default mode=default
     check_paths
     if (( ! fresh )) && [[ $1 == install ]]; then
       echo 'Snell 已安装，运行 snell menu 管理服务或 snell update 切换版本。'
@@ -330,22 +402,29 @@ UNIT
       2|6.0.0) version=6.0.0 ;;
       *) die '请选择 1 或 2。' ;;
     esac
-    if (( fresh )); then
-      if [[ -z $port ]]; then
-        read -rp '请输入 IPv4 监听端口（1024–65535）：' port || die '未读取到端口。'
-      fi
-    else
+    if (( ! fresh )); then
       port=$(value listen)
       port=${port##*:}
     fi
-    [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1024 && 10#$port <= 65535 )) ||
-      die '端口必须是 1024–65535 的整数。'
-    port=$((10#$port))
     dependencies
-    if (( fresh )); then
-      sockets=$(ss -H -lntu "sport = :$port")
-      [[ -z $sockets ]] || die "端口 $port 已被占用。"
-    fi
+    while true; do
+      if [[ -z $port && $fresh == 1 ]]; then
+        read -rp 'IPv4 监听端口（1024–65535，需自行放行）[2345]：' port || die '未读取到端口。'
+        port=${port:-2345}
+      fi
+      if [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1024 && 10#$port <= 65535 )); then
+        port=$((10#$port))
+        if (( ! fresh )); then break; fi
+        sockets=$(ss -H -lntu "sport = :$port")
+        [[ -z $sockets ]] && break
+        echo "端口 $port 已被占用。" >&2
+      else
+        echo '端口必须是 1024–65535 的整数。' >&2
+      fi
+      [[ -t 0 && $fresh == 1 ]] || die '请检查端口。'
+      port=''
+    done
+    if (( fresh )) && [[ -t 0 ]]; then ask_server_options; fi
 
     work=$(mktemp -d)
     trap finish EXIT
@@ -373,12 +452,13 @@ UNIT
     if systemctl is-enabled --quiet "$service"; then was_enabled=1; fi
     changing=1
     if (( fresh )); then
-      local psk
-      psk=$(openssl rand -hex 16)
-      [[ $psk =~ ^[0-9a-f]{32}$ ]] || die '随机密钥生成失败。'
+      if [[ -z $psk ]]; then
+        psk=$(openssl rand -hex 16)
+        [[ $psk =~ ^[0-9a-f]{32}$ ]] || die '随机密钥生成失败。'
+      fi
       mkdir -m 700 "$dir"
       printf '%s\n' "$name" > "$name_file"
-      printf '[snell-server]\nlisten = 0.0.0.0:%s\npsk = %s\n' "$port" "$psk" > "$conf"
+      write_config > "$conf"
     fi
     mkdir -p -m 755 /usr/local/bin
     replace_file "$work/server" "$bin" 755
@@ -449,7 +529,7 @@ UNIT
   }
 
   show_node() {
-    local listen version host key option setting extra=''
+    local listen version host key option setting obfs obfs_host extra=''
     local name=${SNELL_NAME:-} reuse=true tfo=true family=ipv4 mode query port
     listen=$(value listen)
     version=$(installed_version)
@@ -472,6 +552,9 @@ UNIT
         ipv4) family=ipv4; extra+=', ip-version=v4-only' ;;
         ipv6) family=ipv6; extra+=', ip-version=v6-only' ;;
       esac
+    else
+      setting=$(value tfo)
+      case $setting in true|false) tfo=$setting; extra+=", tfo=$tfo" ;; esac
     fi
     query="version=${version%%.*}"
     if [[ $version == 6.* ]]; then
@@ -482,6 +565,13 @@ UNIT
         *) die '无法生成节点，请检查 Snell v6 的 mode 设置。' ;;
       esac
       query+="&mode=$mode"
+    else
+      obfs=$(value obfs)
+      if [[ $obfs == tls || $obfs == http ]]; then
+        obfs_host=$(value obfs-host)
+        query+="&obfs=$obfs&obfs-host=$(uri_encode "$obfs_host")"
+        extra+=", obfs=$obfs, obfs-host=$obfs_host"
+      fi
     fi
     query+="&reuse=$reuse&tfo=$tfo&ecn=true&udp-relay=true"
     echo '以下两种格式包含相同的密钥，请勿公开。'
