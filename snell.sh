@@ -12,7 +12,10 @@ snell_main() {
   readonly dir=/etc/snell
   readonly conf=$dir/snell-server.conf
   readonly marker='# Managed by M48A1/StepByStep snell.sh'
-  readonly files=("$bin" "$unit" "$conf" "$manager")
+  readonly meta=$dir/installer-version
+  readonly legacy_client=$dir/client-options.conf
+  files=("$bin" "$unit" "$conf" "$manager")
+  legacy=0
   work='' changing=0 was_active=0 was_enabled=0 fresh=0
 
   die() { printf 'Snell：%s\n' "$*" >&2; exit 1; }
@@ -29,8 +32,25 @@ snell uninstall       确认后删除本脚本安装的服务、配置和命令
 HELP
   }
 
+  # 旧版把版本号单独保存在 installer-version，服务文件没有新版标记。
+  # 同时核对管理命令、服务和配置，不能只凭一个同名文件接管安装。
+  legacy_install() {
+    local path header
+    [[ -d $dir && ! -L $dir && -x $bin ]] || return 1
+    for path in "$manager" "$unit" "$bin" "$conf" "$meta" "$legacy_client"; do
+      [[ -f $path && -s $path && ! -L $path ]] || return 1
+    done
+    header=$(sed -n '2p;2q' "$manager")
+    [[ $header == '# snell-manager-managed' || $header == "$marker" ]] &&
+      grep -Fxq "LoadCredential=snell.conf:$conf" "$unit" &&
+      grep -Fxq "ExecStart=$bin -c %d/snell.conf" "$unit" &&
+      grep -Fxq '[snell-server]' "$conf" &&
+      [[ -n $(value host "$legacy_client") ]] &&
+      [[ $(<"$meta") =~ ^[56]\.[0-9]+\.[0-9]+$ ]]
+  }
+
   managed() {
-    [[ -f $unit && ! -L $unit ]] && grep -Fxq "$marker" "$unit"
+    (( legacy )) || { [[ -f $unit && ! -L $unit ]] && grep -Fxq "$marker" "$unit"; }
   }
 
   check_paths() {
@@ -38,11 +58,11 @@ HELP
     for path in "$dir" "${files[@]}"; do
       [[ ! -L $path ]] || die "拒绝操作符号链接 $path"
     done
-    if [[ -e $manager ]]; then
+    if [[ -e $manager && $legacy == 0 ]]; then
       # 兼容仓库旧版 591 字节的启动脚本，其他同名程序不覆盖。
       [[ -f $manager ]] && { grep -Fxq "$marker" "$manager" ||
         [[ $(sha256sum "$manager" | cut -d' ' -f1) == 9d9046109a86a833a481e659c1858e3dd838795e6577950439f3836a091a19dc ]]; } ||
-        die "$manager 已被其他程序占用。"
+        die "$manager 已存在，未识别到完整的本仓库安装。请检查现有服务和配置，未覆盖任何文件。"
     fi
     if managed; then
       [[ -f $conf && -f $bin ]] || die '现有安装不完整，请先检查配置和程序。'
@@ -163,10 +183,11 @@ UNIT
   value() {
     awk -v key="$1" 'sub("^[[:space:]]*" key "[[:space:]]*=[[:space:]]*", "") {
       sub(/[[:space:]]+$/, ""); print; exit
-    }' "$conf"
+    }' "${2:-$conf}"
   }
 
   installed_version() {
+    if (( legacy )); then cat "$meta"; return; fi
     awk '/^# Snell / {print $3; exit}' "$unit"
   }
 
@@ -222,7 +243,12 @@ UNIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     download "$version"
-    write_unit "$version"
+    if (( legacy )); then
+      # 原服务中有按网络模式生成的地址族限制，更新时保留原文件。
+      printf '%s\n' "$version" > "$work/version"
+    else
+      write_unit "$version"
+    fi
     # 将已加载的函数保存为独立命令，不重新读取已消费的 /dev/fd 管道。
     {
       printf '#!/usr/bin/env bash\n%s\n' "$marker"
@@ -246,7 +272,11 @@ UNIT
     fi
     mkdir -p -m 755 /usr/local/bin
     replace_file "$work/server" "$bin" 755
-    replace_file "$work/unit" "$unit" 644
+    if (( legacy )); then
+      replace_file "$work/version" "$meta" 600
+    else
+      replace_file "$work/unit" "$unit" 644
+    fi
     systemctl daemon-reload
     if (( fresh )); then systemctl enable "$service"; fi
     start_service restart
@@ -260,10 +290,21 @@ UNIT
   }
 
   node_host() {
-    if [[ -n ${SNELL_HOST:-} ]]; then
-      [[ $SNELL_HOST =~ ^[a-zA-Z0-9._-]+$ ]] || return 1
-      printf '%s\n' "$SNELL_HOST"
-      return
+    local host=${SNELL_HOST:-}
+    if (( legacy )) && [[ -z $host ]]; then
+      host=$(value host "$legacy_client")
+      if [[ $host == YOUR_SERVER_IP ]]; then host=''; fi
+    fi
+    if [[ -n $host ]]; then
+      if [[ $host =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        printf '%s\n' "$host"
+      elif [[ $host == *:* && $host =~ ^\[?[0-9a-fA-F:]+\]?$ ]]; then
+        host=${host#[}
+        printf '[%s]\n' "${host%]}"
+      else
+        return 1
+      fi
+      return 0
     fi
     # 优先使用 SSH 连接的服务端地址。多公网地址或 NAT 环境不猜测映射。
     local client client_port server server_port
@@ -286,14 +327,25 @@ UNIT
   }
 
   show_node() {
-    local listen version host key
+    local listen version host key option setting extra=''
     listen=$(value listen)
     version=$(installed_version)
     key=$(value psk)
     [[ -n $key && -n $listen && -n $version ]] || die '节点配置不完整，请检查服务配置。'
     host=$(node_host) || host=YOUR_SERVER_IP
+    if (( legacy )); then
+      for option in tfo reuse; do
+        setting=$(value "$option" "$legacy_client")
+        case $setting in true|false) extra+=", $option=$setting" ;; esac
+      done
+      case $(value network "$legacy_client") in
+        ipv4) extra+=', ip-version=v4-only' ;;
+        ipv6) extra+=', ip-version=v6-only' ;;
+      esac
+      if [[ $version == 6.* && $(value mode) == unshaped ]]; then extra+=', mode=unshaped'; fi
+    fi
     echo 'Surge 节点（包含密钥，请勿公开）。复制下一行到 [Proxy] 区域。'
-    printf 'Snell = snell, %s, %s, psk=%s, version=%s\n' "$host" "${listen##*:}" "$key" "${version%%.*}"
+    printf 'Snell = snell, %s, %s, psk=%s, version=%s%s\n' "$host" "${listen##*:}" "$key" "${version%%.*}" "$extra"
     if [[ $host == YOUR_SERVER_IP ]]; then
       echo '请将 YOUR_SERVER_IP 替换为服务器公网 IPv4 或域名。'
     fi
@@ -328,12 +380,16 @@ UNIT
   command -v flock >/dev/null || die '请安装 util-linux。'
   exec 9>/run/snell-installer.lock
   flock -n 9 || die '另一个 Snell 操作正在进行。'
+  if legacy_install; then
+    legacy=1
+    files+=("$meta" "$legacy_client")
+  fi
   if [[ -z $action ]]; then
     if managed; then action=menu; else action=install; fi
   fi
   if [[ $action != install ]]; then managed || die '未找到由本脚本安装的 Snell 服务。'; fi
   if [[ $action == menu ]]; then
-    head -n 2 "$unit" | tail -n 1
+    printf 'Snell %s\n' "$(installed_version)"
     systemctl is-active "$service" || true
     echo '1) 启动  2) 停止  3) 重启  4) 状态  5) 日志  6) 查看节点  7) 更新或切换版本  8) 卸载  0) 退出'
     read -rp '请选择：' choice || die '已取消。'
