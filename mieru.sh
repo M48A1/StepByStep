@@ -18,11 +18,97 @@ meta(){
  else echo '{"keys":{}}'; fi
 }
 save(){ printf '%s\n' "$m" >"$tmp/meta"; mv -f "$tmp/meta" "$dir/menu.json"; }
-label(){
- ask 节点名称 "$(jq -r '.node // "HK-01"' <<<"$m")"; local node=$ans
- ask 公网IP或域名 "$(jq -r '.host // empty' <<<"$m")"
+public_ip(){
+ local url ip
+ for url in https://api64.ipify.org https://icanhazip.com; do
+   ip=$(curl -q -"$1" --noproxy '*' -fsS --connect-timeout 3 --max-time 6 --max-filesize 128 "$url" 2>/dev/null) || continue
+   if python3 -c 'import ipaddress,sys
+try: a=ipaddress.ip_address(sys.argv[2])
+except ValueError: sys.exit(1)
+sys.exit(not (a.version==int(sys.argv[1]) and a.is_global and not a.is_multicast and "%" not in sys.argv[2]))' "$1" "$ip"; then
+     echo "$ip"; return 0
+   fi
+ done
+ return 1
+}
+address(){
+ local current family ip default=1
+ current=$(jq -r '.host // empty' <<<"$m")
+ if [[ -n $current ]];then default=3;fi
+ ask '节点地址 1 自动检测 IPv4 / 2 自动检测 IPv6 / 3 手填或保留' "$default"
+ case $ans in
+ 1|2)
+   family=4; if [[ $ans == 2 ]];then family=6;fi
+   if ip=$(public_ip "$family");then
+     echo "检测到公网 IPv$family：$ip"
+     current=$ip
+   else
+     echo "IPv$family 检测失败，请手填或保留原地址"
+   fi;;
+ 3) ;;
+ *) die 无效选项;;
+ esac
+ ask 公网IP或域名 "$current"
  [[ -n $ans ]] || die 地址不能为空
- m=$(jq --arg n "$node" --arg h "$ans" '.node=$n|.host=$h' <<<"$m")
+ m=$(jq --arg h "$ans" '.host=$h' <<<"$m")
+}
+label(){
+ ask 节点名称 "$(jq -r '.node // "HK-01"' <<<"$m")"
+ m=$(jq --arg n "$ans" '.node=$n' <<<"$m")
+ address
+}
+dns_policy(){
+ local policy
+ ask 'DNS 解析 0 保留 / 1 按返回顺序 / 2 优先 IPv4 / 3 优先 IPv6 / 4 仅 IPv4 / 5 仅 IPv6' 0
+ case $ans in
+ 0) return 0;; 1) policy=USE_FIRST_IP;; 2) policy=PREFER_IPv4;; 3) policy=PREFER_IPv6;;
+ 4) policy=ONLY_IPv4;; 5) policy=ONLY_IPv6;; *) die 无效策略;;
+ esac
+ cfg=$(jq --arg p "$policy" '.dns.dualStack=$p' <<<"$cfg")
+}
+resolver(){
+ local d=/etc/systemd/system/mita.service.d file old=no
+ file=$d/80-mieru-menu.conf
+ local res=/etc/mieru-menu-resolv.conf
+ ask 'Mita DNS 服务器 0 不变 / 1 跟随系统 / 2 Cloudflare / 3 Google / 4 自定义' 0
+ case $ans in
+ 0) return 0;;
+ 1) [[ -f $file ]] || return 0;;
+ 2) ans=1.1.1.1,1.0.0.1;;
+ 3) ans=8.8.8.8,8.8.4.4;;
+ 4) ask 'DNS 地址（IPv4 或 IPv6，最多三个，英文逗号分隔）'; [[ $ans != 1 ]] || die DNS地址无效;;
+ *) die 无效选项;;
+ esac
+ if [[ -f $file ]];then
+   grep -qxF '# managed by mieru-menu' "$file" || die 已存在其他服务配置
+   cp "$file" "$tmp/drop"; cp "$res" "$tmp/res";old=yes
+ elif [[ -e $res ]];then die DNS文件路径已占用;fi
+ if [[ $ans != 1 ]];then
+   python3 - "$ans" >"$tmp/names" <<'PY'
+import ipaddress, sys
+items=sys.argv[1].split(",")
+if len(items)>3 or "%" in sys.argv[1]: sys.exit("DNS 地址无效")
+for item in items:
+    try: print("nameserver",ipaddress.ip_address(item.strip()))
+    except ValueError: sys.exit("DNS 地址无效")
+PY
+   cat "$tmp/names"
+   printf '%s\n' '# managed by mieru-menu' '[Service]' "BindReadOnlyPaths=$res:/etc/resolv.conf" 'Environment=GODEBUG=netdns=go' >"$tmp/drop.new"
+ else echo 恢复系统DNS;fi
+ running || die 请先启动代理
+ yes '将重启 mita 服务并断开现有连接，确认？' n || return 0
+ if [[ -f $tmp/drop.new ]];then
+   mkdir -p -m755 "$d"
+   install -m644 "$tmp/names" "$res"
+   install -m644 "$tmp/drop.new" "$file"
+ else rm -f "$file" "$res";fi
+ if systemctl daemon-reload && systemctl restart mita && (daemon) && (running || mita start) && running;then
+   echo DNS服务器已更新
+ else
+   if [[ $old == yes ]];then install -m644 "$tmp/res" "$res";install -m644 "$tmp/drop" "$file"
+   else rm -f "$file" "$res";fi
+   systemctl daemon-reload;systemctl restart mita;daemon;if ! running;then mita start;fi;die DNS启动检查失败，已恢复原文件
+ fi
 }
 credential(){
  read -rsp '密码（回车随机生成）> ' pw; echo
@@ -77,7 +163,7 @@ package(){
 running(){ [[ $(mita status) == *RUNNING* ]]; }
 readcfg(){ mita describe config | sed -n '/^[[:space:]]*{/,$p' | jq -e 'select(type=="object")'; }
 apply(){
- jq '{portBindings,users:[.users[].name]}' <<<"$cfg"
+ jq '{dns,portBindings,users:[.users[].name]}' <<<"$cfg"
  yes '确认应用配置？' y || exit 0
  local was=no
  if running;then was=yes;fi
@@ -119,16 +205,18 @@ action(){
  label;ask 用户名 tom;name=$ans;credential;ports
  auto=disable;if yes 开机自启？ y;then auto=enable;fi
  cfg=$(jq --arg n "$name" --slurpfile b <(echo "$bindings") '{portBindings:$b[0],users:[{name:$n,password:.keys[$n]}],loggingLevel:"INFO"}' <<<"$m")
+ dns_policy
  if ! has mita;then yes 安装官方最新版？ y || exit 0;package;fi
- mode=init;apply;;
+ mode=init;apply;resolver;;
  2)
+ if [[ -f /etc/mieru-menu-resolv.conf ]];then cat /etc/mieru-menu-resolv.conf;fi
  jq '{node,host}' <<<"$m"
- if has mita;then readcfg | jq '{portBindings,users:[.users[]?.name]}' || echo 无法读取实时配置;fi
+ if has mita;then readcfg | jq '{dns,portBindings,users:[.users[]?.name]}' || echo 无法读取实时配置;fi
  if yes '显示本机保存的明文密码？外部修改后可能过期';then jq '.keys' <<<"$m";fi;;
  3) label;save;;
  4|5|6|7|8)
  readcfg >"$tmp/old";cfg=$(cat "$tmp/old");mode=user
- jq '{portBindings,users:[.users[].name]}' <<<"$cfg"
+ jq '{dns,portBindings,users:[.users[].name]}' <<<"$cfg"
  if [[ $1 == 4 || $1 == 5 ]];then
  ports;mode=net;cfg=$(jq --slurpfile b <(echo "$bindings") '.portBindings=$b[0]' <<<"$cfg")
  else
@@ -153,10 +241,19 @@ action(){
  12) journalctl -u mita -n 60 --no-pager;;
  13) yes 更新服务端可能断开连接，继续？ || exit 0;package;;
  14) ask '1 启用自启 / 2 禁用自启' 1;case $ans in 1) systemctl enable mita;;2) systemctl disable mita;;esac;;
+ 16) address;save; echo 已保存节点地址;;
+ 17) readcfg >"$tmp/old";cfg=$(cat "$tmp/old");mode=net
+ dns_policy
+ if [[ $cfg != "$(cat "$tmp/old")" ]];then apply;fi
+ resolver;;
  15) ask '卸载 Mita 和菜单，删除 menu.json、node.txt，保留防火墙规则。输入 DELETE 确认'
  [[ $ans == DELETE ]] || exit 0
  if has mita;then dpkg --purge mita;fi
  if [[ $(readlink /usr/local/bin/mieru || :) == "$bin" ]];then rm /usr/local/bin/mieru;fi
+ if grep -qxF '# managed by mieru-menu' /etc/systemd/system/mita.service.d/80-mieru-menu.conf 2>/dev/null;then
+ rm -f /etc/systemd/system/mita.service.d/80-mieru-menu.conf /etc/mieru-menu-resolv.conf
+ systemctl daemon-reload
+ fi
  rm -f "$dir/menu.json" "$dir/node.txt" "$bin";;
  *) echo 无效选项;;
  esac
@@ -164,8 +261,8 @@ action(){
 main(){
  (( EUID == 0 )) || die 请使用root运行
  install -d -m700 "$dir"
- for tool in jq curl openssl ss;do
- if ! has "$tool";then (umask 022; apt-get update;apt-get install -y jq curl openssl iproute2 ca-certificates);break;fi
+ for tool in jq curl openssl python3 ss;do
+ if ! has "$tool";then (umask 022; apt-get update;apt-get install -y jq curl openssl iproute2 python3 ca-certificates);break;fi
  done
  local first=no k
  if [[ ! $0 -ef $bin ]];then
@@ -176,6 +273,7 @@ main(){
  if [[ /usr/local/bin/mieru -ef $bin ]];then echo '快捷命令 mieru';fi
  if has mita;then echo 检测到已有服务，保留配置;else first=yes;fi
  fi
+ case ${1:-} in ip) action 16;return;; dns) action 17;return;; esac
  while :;do
  if [[ $first == yes ]];then k=1;first=no
  else
@@ -184,7 +282,8 @@ main(){
  echo '1 安装或初始化   2 查看节点和密码   3 修改名称和地址
 4/5 设置端口和协议   6 修改账号密码   7 添加用户   8 删除用户
 9 启动   10 停止   11 重启代理   12 日志
-13 更新   14 开机自启   15 卸载   0 退出'
+13 更新   14 开机自启   15 卸载
+16 检测公网 IP   17 设置 DNS   0 退出'
  read -rp '选择 > ' k || break
  [[ $k != 0 ]] || break
  fi
