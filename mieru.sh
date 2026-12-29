@@ -258,6 +258,43 @@ action(){
  *) echo 无效选项;;
  esac
 }
+startup_cleanup(){
+ local p status reload=no drop=/etc/systemd/system/mita.service.d/80-mieru-menu.conf
+ local -a menus=() data=()
+ status=$(dpkg-query -W -f='${db:Status-Status}' mita 2>/dev/null || :)
+ for p in "$bin" "$bin.old" "$dir"/mieru-menu.old.*;do
+   if [[ -f $p || -L $p ]];then menus+=("$p");fi
+ done
+ if [[ $(readlink /usr/local/bin/mieru || :) == "$bin" ]];then menus+=(/usr/local/bin/mieru);fi
+ for p in "$dir/menu.json" "$dir/node.txt";do
+   if [[ -f $p || -L $p ]];then data+=("$p");fi
+ done
+ if grep -qxF '# managed by mieru-menu' "$drop" 2>/dev/null;then
+   reload=yes;data+=("$drop" /etc/mieru-menu-resolv.conf)
+ fi
+ if [[ $status == not-installed ]];then status=;fi
+ if [[ -z $status ]] && ! has mita && (( ! ${#menus[@]} && ! ${#data[@]} ));then return 0;fi
+ echo '检测到已有 Mieru 相关内容，请核对路径（同名文件可能属于其他程序）'
+ if [[ -n $status ]];then echo "系统软件包 mita：$status"
+ elif has mita;then echo "非软件包安装的 mita（保留）：$(command -v mita)";fi
+ for p in "${menus[@]}";do printf '菜单或同名文件  %q\n' "$p";done
+ for p in "${data[@]}";do printf '配置  %q\n' "$p";done
+ ask '是否删除后继续安装？0 保留配置并按原流程升级 / 1 仅删除列出的菜单和旧副本 / 2 同时清除 mita 软件包及列出的配置 / 3 退出' 0
+ case $ans in
+ 0) return 0;;
+ 1) (( ${#menus[@]} )) || die 没有可删除的旧菜单
+    ask '保留服务和节点配置，删除上面列出的菜单及旧副本。输入 MENU 确认'
+    [[ $ans == MENU ]] || exit 0;;
+ 2) ask '卸载 mita 软件包会中断服务，删除上述菜单、配置及保存的密码，保留防火墙规则。输入 DELETE 确认'
+    [[ $ans == DELETE ]] || exit 0
+    if [[ -n $status ]];then dpkg --purge mita;fi
+    for p in "${data[@]}";do rm -f -- "$p";done
+    if [[  $reload == yes ]] && has systemctl;then systemctl daemon-reload;fi;;
+ 3) exit 0;;
+ *) die 无效选项;;
+ esac
+ for p in "${menus[@]}";do rm -f -- "$p";done
+}
 install_menu(){
  local backup
  if [[ -L $bin || ( -e $bin && ! -f $bin ) ]];then
@@ -266,9 +303,9 @@ install_menu(){
  if [[ -f $bin ]] && ! grep -Eq '^# Mita (menu bash|interactive manager) v1[[:space:]]*$' "$bin";then
    echo "发现未识别版本的常驻命令：$bin"
    if ! grep -IqE 'mieru-menu|/root/mieru|Mieru 管理' "$bin" || ! grep -Iqi 'mita' "$bin";then
-     die "无法确认是 Mieru 菜单，未覆盖。请运行 file $bin 查看。"
+     echo "无法确认 $bin 的来源。确认是旧菜单后可选择保留副本并升级。"
    fi
-   ask '疑似旧版 Mieru 菜单。保留旧文件并升级？输入 UPDATE 确认'
+   ask '确认该文件是旧菜单，保留副本并升级？输入 UPDATE 确认'
    [[ $ans == UPDATE ]] || die 已取消，旧文件未修改
    backup=$(mktemp "$dir/mieru-menu.old.XXXXXXXX")
    cp -- "$bin" "$backup"
@@ -284,6 +321,7 @@ main(){
  done
  local first=no k
  if [[ ! $0 -ef $bin ]];then
+ if [[ $# == 0 ]];then startup_cleanup;fi
  install_menu
  if ! has mieru && [[ ! -L /usr/local/bin/mieru ]];then ln -s "$bin" /usr/local/bin/mieru;fi
  echo '常驻命令 mieru-menu'
