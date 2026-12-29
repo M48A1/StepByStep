@@ -218,6 +218,64 @@ apply(){
  else echo UFW未启用，未修改规则;fi
  fi
 }
+show_qr(){
+ local links link
+ if ! links=$(python3 - 3<<<"$m" 4<<<"$cfg" <<'PY'
+import json, os, ipaddress, sys
+from urllib.parse import quote, urlencode
+meta, config = (json.load(os.fdopen(fd)) for fd in (3, 4))
+host = (meta.get("host") or "").strip()
+if host.startswith("[") and host.endswith("]"):
+    host = host[1:-1]
+if ":" in host:
+    try: host = "[" + str(ipaddress.IPv6Address(host)) + "]"
+    except ValueError: sys.exit("IPv6 地址无效，请用菜单 16 更新")
+elif not host or any(c in "/?#@[]%\\" or c.isspace() for c in host):
+    sys.exit("请用菜单 16 设置有效的公网 IP 或域名")
+else:
+    host = host.encode("idna").decode()
+ports = {}
+for b in config.get("portBindings") or []:
+    protocol = b.get("protocol")
+    if protocol not in ("TCP", "UDP"): sys.exit("端口协议无效")
+    first, _, last = str(b.get("portRange") or b.get("port")).partition("-")
+    if not first.isdecimal() or not (last or first).isdecimal():
+        sys.exit("端口格式无效")
+    lo, hi = int(first), int(last or first)
+    if not 1 <= lo <= hi <= 65535: sys.exit("端口范围无效")
+    ports.setdefault(protocol, []).append((lo, hi))
+if not ports: sys.exit("没有可用的监听端口")
+params = []
+for protocol, ranges in ports.items():
+    merged = []
+    for lo, hi in sorted(ranges):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    for lo, hi in merged:
+        params.extend([("port", str(lo) if lo == hi else f"{lo}-{hi}"), ("protocol", protocol)])
+for account in config.get("users") or []:
+    name = account["name"]
+    password = (meta.get("keys") or {}).get(name)
+    if not password:
+        print("跳过未保存密码的用户：" + name, file=sys.stderr)
+        continue
+    query = urlencode([("profile", meta.get("node") or name)] + params)
+    print("mierus://{}:{}@{}?{}".format(quote(name, safe=""), quote(password, safe=""), host, query))
+PY
+ );then return 0;fi
+ [[ -n $links ]] || return 0
+ if ! has qrencode && yes '安装 qrencode 以在本机生成二维码？' y;then
+   (umask 022; apt-get update && apt-get install -y qrencode) || echo '安装失败，仍可复制链接'
+ fi
+ while IFS= read -r link;do
+   printf '\nMieru 导入链接（含密码，请勿公开）\n%s\n' "$link"
+   if has qrencode;then
+     printf '%s' "$link" | qrencode -t ANSIUTF8 -m 4 || echo '二维码生成失败，请复制链接'
+   fi
+ done <<<"$links"
+}
 action(){
  tmp=$(mktemp -d "$dir/.work.XXXXXXXX")
  trap 'rm -rf -- "$tmp"' EXIT
@@ -232,12 +290,19 @@ action(){
  cfg=$(jq --arg n "$name" --slurpfile b <(echo "$bindings") '{portBindings:$b[0],users:[{name:$n,password:.keys[$n]}],loggingLevel:"INFO"}' <<<"$m")
  dns_policy
  if ! has mita;then yes 安装官方最新版？ y || exit 0;package;fi
- mode=init;apply;resolver;;
+ mode=init;apply;resolver
+ if yes '显示导入链接和二维码（含密码）？';then show_qr;fi;;
  2)
  if [[ -f /etc/mieru-menu-resolv.conf ]];then cat /etc/mieru-menu-resolv.conf;fi
  jq '{node,host}' <<<"$m"
- if has mita;then readcfg | jq '{dns,portBindings,users:[.users[]?.name]}' || echo 无法读取实时配置;fi
- if yes '显示本机保存的明文密码？外部修改后可能过期';then jq '.keys' <<<"$m";fi;;
+ cfg=
+ if has mita && cfg=$(readcfg);then
+   jq '{dns,portBindings,users:[.users[]?.name]}' <<<"$cfg"
+ else cfg=;echo 无法读取实时配置，跳过二维码;fi
+ if yes '显示本机保存的明文密码、导入链接和二维码？外部修改后可能过期';then
+   jq '.keys' <<<"$m"
+   if [[ -n $cfg ]];then show_qr;fi
+ fi;;
  3) label;save;;
  4|5|6|7|8)
  readcfg >"$tmp/old";cfg=$(cat "$tmp/old");mode=user
@@ -368,7 +433,7 @@ main(){
  echo '======== Mieru 管理 ========'
  if has mita;then dpkg-query -W mita || :;mita status || :;systemctl is-enabled mita || :;fi
  echo '[ 1]  安装或初始化
-[ 2]  查看节点和密码
+[ 2]  查看节点、密码和二维码
 [ 3]  修改名称和地址
 [ 4]  设置端口和协议
 [ 5]  设置端口和协议（同 4）
