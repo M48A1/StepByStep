@@ -17,3 +17,5 @@ bash <(curl -Ls https://raw.githubusercontent.com/M48A1/StepByStep/refs/heads/ma
 ```bash
 bash <(curl -qfsSL --proto '=https' https://raw.githubusercontent.com/M48A1/StepByStep/refs/heads/main/snell.sh)
 ```
+
+# Mieru
