@@ -35,7 +35,11 @@ address(){
  local current family ip default=1
  current=$(jq -r '.host // empty' <<<"$m")
  if [[ -n $current ]];then default=3;fi
- ask '节点地址 1 自动检测 IPv4 / 2 自动检测 IPv6 / 3 手填或保留' "$default"
+ printf '%s\n' '---- 节点地址 ----
+[1]  自动检测 IPv4
+[2]  自动检测 IPv6
+[3]  手填或保留'
+ ask '请选择' "$default"
  case $ans in
  1|2)
    family=4; if [[ $ans == 2 ]];then family=6;fi
@@ -59,7 +63,14 @@ label(){
 }
 dns_policy(){
  local policy
- ask 'DNS 解析 0 保留 / 1 按返回顺序 / 2 优先 IPv4 / 3 优先 IPv6 / 4 仅 IPv4 / 5 仅 IPv6' 0
+ printf '%s\n' '---- DNS 解析 ----
+[0]  保留
+[1]  按返回顺序
+[2]  优先 IPv4
+[3]  优先 IPv6
+[4]  仅 IPv4
+[5]  仅 IPv6'
+ ask '请选择' 0
  case $ans in
  0) return 0;; 1) policy=USE_FIRST_IP;; 2) policy=PREFER_IPv4;; 3) policy=PREFER_IPv6;;
  4) policy=ONLY_IPv4;; 5) policy=ONLY_IPv6;; *) die 无效策略;;
@@ -70,7 +81,13 @@ resolver(){
  local d=/etc/systemd/system/mita.service.d file old=no
  file=$d/80-mieru-menu.conf
  local res=/etc/mieru-menu-resolv.conf
- ask 'Mita DNS 服务器 0 不变 / 1 跟随系统 / 2 Cloudflare / 3 Google / 4 自定义' 0
+ printf '%s\n' '---- Mita DNS 服务器 ----
+[0]  不变
+[1]  跟随系统
+[2]  Cloudflare
+[3]  Google
+[4]  自定义'
+ ask '请选择' 0
  case $ans in
  0) return 0;;
  1) [[ -f $file ]] || return 0;;
@@ -116,9 +133,17 @@ credential(){
  m=$(jq --arg n "$name" '.keys[$n]=input' <<<"$m $(printf %s "$pw"|jq -Rs .)")
 }
 ports(){
- ask '协议 1 TCP / 2 UDP / 3 TCP+UDP' 1
+ printf '%s\n' '---- 协议 ----
+[1]  TCP
+[2]  UDP
+[3]  TCP+UDP'
+ ask '请选择' 1
  case $ans in 1) protocols=(TCP);;2) protocols=(UDP);;3) protocols=(TCP UDP);;*) die 无效协议;;esac
- ask '端口模式 1 单个 / 2 多个 / 3 连续范围' 1
+ printf '%s\n' '---- 端口模式 ----
+[1]  单个
+[2]  多个
+[3]  连续范围'
+ ask '请选择' 1
  case $ans in
  1) ask 监听端口 16888; [[ $ans =~ ^[0-9]+$ ]] || die 格式错误;;
  2) ask 端口列表 16888,26888; [[ $ans =~ ^[0-9]+(,[0-9]+)+$ ]] || die 请使用英文逗号;;
@@ -240,7 +265,10 @@ action(){
  11) daemon;if running;then mita stop;fi;mita start;;
  12) journalctl -u mita -n 60 --no-pager;;
  13) yes 更新服务端可能断开连接，继续？ || exit 0;package;;
- 14) ask '1 启用自启 / 2 禁用自启' 1;case $ans in 1) systemctl enable mita;;2) systemctl disable mita;;esac;;
+ 14) printf '%s\n' '---- 开机自启 ----
+[1]  启用自启
+[2]  禁用自启'
+ ask '请选择' 1;case $ans in 1) systemctl enable mita;;2) systemctl disable mita;;esac;;
  16) address;save; echo 已保存节点地址;;
  17) readcfg >"$tmp/old";cfg=$(cat "$tmp/old");mode=net
  dns_policy
@@ -279,7 +307,12 @@ startup_cleanup(){
  elif has mita;then echo "非软件包安装的 mita（保留）：$(command -v mita)";fi
  for p in "${menus[@]}";do printf '菜单或同名文件  %q\n' "$p";done
  for p in "${data[@]}";do printf '配置  %q\n' "$p";done
- ask '是否删除后继续安装？0 保留配置并按原流程升级 / 1 仅删除列出的菜单和旧副本 / 2 同时清除 mita 软件包及列出的配置 / 3 退出' 0
+ printf '%s\n' '---- 是否删除后继续安装？ ----
+[0]  保留配置并按原流程升级
+[1]  仅删除列出的菜单和旧副本
+[2]  删除菜单、mita 软件包和配置
+[3]  退出'
+ ask '请选择' 0
  case $ans in
  0) return 0;;
  1) (( ${#menus[@]} )) || die 没有可删除的旧菜单
@@ -334,11 +367,24 @@ main(){
  else
  echo '======== Mieru 管理 ========'
  if has mita;then dpkg-query -W mita || :;mita status || :;systemctl is-enabled mita || :;fi
- echo '1 安装或初始化   2 查看节点和密码   3 修改名称和地址
-4/5 设置端口和协议   6 修改账号密码   7 添加用户   8 删除用户
-9 启动   10 停止   11 重启代理   12 日志
-13 更新   14 开机自启   15 卸载
-16 检测公网 IP   17 设置 DNS   0 退出'
+ echo '[ 1]  安装或初始化
+[ 2]  查看节点和密码
+[ 3]  修改名称和地址
+[ 4]  设置端口和协议
+[ 5]  设置端口和协议（同 4）
+[ 6]  修改账号密码
+[ 7]  添加用户
+[ 8]  删除用户
+[ 9]  启动
+[10]  停止
+[11]  重启代理
+[12]  查看日志
+[13]  更新服务端
+[14]  开机自启
+[15]  卸载
+[16]  检测公网 IP
+[17]  设置 DNS
+[ 0]  退出'
  read -rp '选择 > ' k || break
  [[ $k != 0 ]] || break
  fi
