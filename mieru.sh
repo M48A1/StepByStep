@@ -258,6 +258,24 @@ action(){
  *) echo 无效选项;;
  esac
 }
+install_menu(){
+ local backup
+ if [[ -L $bin || ( -e $bin && ! -f $bin ) ]];then
+   die "$bin 是链接或特殊文件，未覆盖。请运行 ls -ld $bin 查看。"
+ fi
+ if [[ -f $bin ]] && ! grep -Eq '^# Mita (menu bash|interactive manager) v1[[:space:]]*$' "$bin";then
+   echo "发现未识别版本的常驻命令：$bin"
+   if ! grep -IqE 'mieru-menu|/root/mieru|Mieru 管理' "$bin" || ! grep -Iqi 'mita' "$bin";then
+     die "无法确认是 Mieru 菜单，未覆盖。请运行 file $bin 查看。"
+   fi
+   ask '疑似旧版 Mieru 菜单。保留旧文件并升级？输入 UPDATE 确认'
+   [[ $ans == UPDATE ]] || die 已取消，旧文件未修改
+   backup=$(mktemp "$dir/mieru-menu.old.XXXXXXXX")
+   cp -- "$bin" "$backup"
+   echo "旧菜单已保留在 $backup"
+ fi
+ install -m700 "$0" "$bin"
+}
 main(){
  (( EUID == 0 )) || die 请使用root运行
  install -d -m700 "$dir"
@@ -266,8 +284,7 @@ main(){
  done
  local first=no k
  if [[ ! $0 -ef $bin ]];then
- if [[ -e $bin ]] && ! grep -qx '# Mita menu bash v1' "$bin" && ! grep -qx '# Mita interactive manager v1' "$bin";then die 命令路径已占用;fi
- install -m700 "$0" "$bin"
+ install_menu
  if ! has mieru && [[ ! -L /usr/local/bin/mieru ]];then ln -s "$bin" /usr/local/bin/mieru;fi
  echo '常驻命令 mieru-menu'
  if [[ /usr/local/bin/mieru -ef $bin ]];then echo '快捷命令 mieru';fi
