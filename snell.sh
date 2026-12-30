@@ -32,7 +32,7 @@ snell start|stop|restart|status|logs
 snell show            查看节点、Surge 配置和二维码（包含密钥）
 snell qr              显示节点链接和二维码
 bash snell.sh update-manager  仅更新管理命令
-snell update          重装或切换脚本支持的版本，保留配置
+snell update          保留配置重装，可选正式版、测试版或输入版本号
 snell uninstall       确认后删除本脚本安装的服务、配置和命令
 HELP
   }
@@ -51,7 +51,7 @@ HELP
       grep -Fxq "ExecStart=$bin -c %d/snell.conf" "$unit" &&
       grep -Fxq '[snell-server]' "$conf" &&
       [[ -n $(value host "$legacy_client") ]] &&
-      [[ $(<"$meta") =~ ^[56]\.[0-9]+\.[0-9]+$ ]]
+      valid_release "$(<"$meta")"
   }
 
   managed() {
@@ -83,10 +83,10 @@ HELP
 
 # 管理服务端版本。只在进入此功能时联网，不在日常菜单后台轮询。
 valid_release() {
-  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+  [[ $1 =~ ^([5-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
 }
 
-# 官方以 Markdown 发布更新记录。仅解析明确的版本标题，下载仍需内置校验值。
+# 正式版和测试版来自官方发布记录，安装时按目标架构单独核验。
 load_releases() {
   local releases channel number
   releases=$(curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 \
@@ -95,10 +95,10 @@ load_releases() {
       function emit() {
         if (version != "") print (preview ? "beta" : "stable"), version
       }
-      /^### v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$)/ {
-        emit(); version=substr($2,2); preview=0
+      /^### v[0-9]+\.[0-9]+\.[0-9]+([-[:space:]]|$)/ {
+        emit(); version=substr($2,2); sub(/\r$/, "", version); preview=(version ~ /-/)
       }
-      /[Bb]eta|[Aa]lpha|测试阶段|测试版|预发布/ {preview=1}
+      /[Bb]eta|[Aa]lpha|测试阶段|测试版|预发布|候选版/ {preview=1}
       END {emit()}
     ') || return 0
   while read -r channel number; do
@@ -106,10 +106,6 @@ load_releases() {
     if [[ $channel == stable && -z $stable ]]; then stable=$number; fi
     if [[ $channel == beta && -z $beta ]]; then beta=$number; fi
   done <<< "$releases"
-}
-
-supported_release() {
-  [[ $1 == 5.0.1 || $1 == 6.0.0 ]]
 }
 
 core_version() {
@@ -148,10 +144,7 @@ manage_versions() {
     printf '\n======== Snell 版本管理 ========\n'
     printf '当前版本    %s\n最新稳定版  %s\n最近测试版  %s\n更新状态    %s\n' \
       "${current:-未安装或未知}" "${stable:-查询失败}" "${beta:-未找到或查询失败}" "$status"
-    echo '可安装的已校验版本：5.0.1、6.0.0。'
-    if [[ -n $stable ]] && ! supported_release "$stable"; then
-      echo '官网稳定版尚未内置校验值，请先更新管理脚本。'
-    fi
+    echo '下载后优先核对官网 SHA-256，缺少摘要时使用内置值或提示确认。'
     case $mode in
       check) [[ -n $stable ]] || return 1; return 0 ;;
       upgrade) selection=5 ;;
@@ -181,12 +174,7 @@ manage_versions() {
         target=$stable ;;
       *) echo '无效选项。'; continue ;;
     esac
-    if ! valid_release "$target"; then echo '没有可用版本或版本号格式无效。'; continue; fi
-    if ! supported_release "$target"; then
-      echo '未内置该版本的官方安装包校验值，未安装。'
-      if [[ $mode == upgrade ]]; then return 1; fi
-      continue
-    fi
+    if ! valid_release "$target"; then echo '没有可用版本或版本号无效，请选择 Snell 5 及以上版本。'; continue; fi
     if [[ -n $current ]] && newer_release "$current" "$target"; then echo '注意：即将降级，旧版本可能不兼容当前配置。'; fi
     if [[ $selection == 2 || $target == "$beta" || $target == *-* || ( -z $stable && $target == 6.0.0 ) ]]; then echo '注意：目标为测试版本，可能不稳定。'; fi
     printf '目标版本 %s。将保留已有节点配置，安装期间可能中断连接。\n' "$target"
@@ -273,7 +261,7 @@ history_flow() {
     }
     snell_binary() { known_server_binary || { regular "$unit" && snell_unit "$unit" && grep -aiq snell "$1"; }; }
     snell_config() { grep -Fxq '[snell-server]' "$1"; }
-    snell_version() { grep -Eq '^v?[56]\.[0-9]+\.[0-9]+[-.a-zA-Z0-9]*$' "$1"; }
+    snell_version() { grep -Eq '^v?([5-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+[-.a-zA-Z0-9]*$' "$1"; }
     snell_client() { [[ -n $(value host "$1") ]]; }
     snell_sysctl() { grep -Fxq '# Created by snell.sh' "$1"; }
     cache_matches() {
@@ -424,9 +412,97 @@ history_flow() {
     done
   }
 
-  # SHA-256 由维护者从 dl.nssurge.com 的原始 zip 计算。新版本须逐架构重新核对。
+  # 只接受当前压缩包的 SHA-256。兼容纯摘要、sha256sum 和 BSD 格式。
+  # 1 表示有效清单中没有目标文件，2 表示格式错误或条目冲突。
+  parse_sha256() {
+    LC_ALL=C awk -v file="$1" -v manifest="$2" '
+      { sub(/\r$/, "") }
+      /^[[:space:]]*(#|$)/ {next}
+      {
+        if (NF == 1 && !manifest) {
+          name=file; digest=$1
+        } else if (NF == 2) {
+          name=$2; sub(/^\*/, "", name); digest=$1
+        } else if (NF == 4 && $1 == "SHA256" && $2 ~ /^\(.+\)$/ && $3 == "=") {
+          name=substr($2,2,length($2)-2); digest=$4
+        } else { bad=1; next }
+        sub(/^\.\//, "", name)
+        if (length(digest)!=64 || digest ~ /[^a-fA-F0-9]/ || !length(name)) { bad=1; next }
+        entries++
+        if (name != file) { if (!manifest) bad=1; next }
+        digest=tolower(digest)
+        if (found && result != digest) bad=1
+        result=digest; found=1
+      }
+      END {
+        if (bad || !entries) exit 2
+        if (!found) exit 1
+        print result
+      }
+    ' "$3"
+  }
+
+  # 仅探测官方下载站，不把连接失败或异常响应当作“没有校验值”。
+  official_sha256() {
+    local url=$1 endpoint code digest rc manifest failed=0
+    for endpoint in "$url.sha256" "${url%.zip}.sha256" "${url%/*}/SHA256SUMS"; do
+      manifest=0
+      if [[ $endpoint == */SHA256SUMS ]]; then manifest=1; fi
+      if ! code=$(curl -q -sS --proto '=https' --tlsv1.2 --connect-timeout 4 --max-time 8 \
+          --max-filesize 262144 -w '%{http_code}' -o "$work/checksums" "$endpoint"); then
+        failed=1; continue
+      fi
+      case $code in
+        404|410) continue ;;
+        200) ;;
+        *) failed=1; continue ;;
+      esac
+      if digest=$(parse_sha256 "${url##*/}" "$manifest" "$work/checksums"); then
+        printf '%s\n' "$digest"
+        return 0
+      else
+        rc=$?
+        if [[ $rc != 1 ]]; then return 2; fi
+      fi
+    done
+    if (( failed )); then return 3; fi
+    return 1
+  }
+
+  verify_archive() {
+    local url=$1 pinned=$2 expected actual answer rc
+    if expected=$(official_sha256 "$url"); then
+      [[ -z $pinned || $expected == "$pinned" ]] || die '官网摘要与内置值冲突，已停止安装。'
+      echo '使用官方下载站的 SHA-256。'
+    else
+      rc=$?
+      case $rc in
+        1) ;;
+        3) [[ -n $pinned ]] || die '无法可靠查询官方校验文件，请稍后重试。' ;;
+        *) die '官方校验文件无效或摘要冲突，已停止安装。' ;;
+      esac
+      expected=$pinned
+      if [[ -n $expected ]]; then echo '未取得官网摘要，使用内置 SHA-256 校验。'; fi
+    fi
+    actual=$(sha256sum < "$work/server.zip") || die '无法计算下载包 SHA-256。'
+    actual=${actual%% *}
+    [[ $actual =~ ^[0-9a-f]{64}$ ]] || die '本地 SHA-256 结果无效。'
+    if [[ -n $expected ]]; then
+      [[ $actual == "$expected" ]] || die '安装包 SHA-256 不匹配，已停止安装。'
+      echo 'SHA-256 校验通过。'
+      return 0
+    fi
+    printf '下载地址：%s\n本地 SHA-256：%s\n' "$url" "$actual" >&2
+    echo '警告：未找到官方或内置校验值，无法核实安装包完整性。继续将运行未经校验的服务端。' >&2
+    [[ -t 0 && -t 2 ]] || die '非交互环境禁止跳过校验。'
+    read -rp '仅本次继续请输入 UNVERIFIED，回车取消 > ' answer || answer=''
+    [[ $answer == UNVERIFIED ]] || die '已取消，未安装下载包。'
+  }
+
+  # 保留已核对的历史包摘要。未知版本不会沿用其他版本或架构的摘要。
   download() {
-    local version=$1 arch hash
+    local version=$1 arch hash= url code
+    valid_release "$version" || die '无效的 Snell 版本号。'
     case $(uname -m) in
       x86_64) arch=amd64 ;;
       aarch64|arm64) arch=aarch64 ;;
@@ -440,13 +516,13 @@ history_flow() {
       6.0.0-amd64)   hash=8a9c4463ca87cfa5eaa37c6af0d37ab93ea275aa12391985bb2a375ca3abd7f2 ;;
       6.0.0-aarch64) hash=a0b2915cbc77dc3baf8fa069e741c20808d8a10c3a8a93e709a0a580645c3bd7 ;;
       6.0.0-i386)    hash=67060ef79ac4ef0bb64c520302396620b3a06f8f6d5ceb450be283e4fa749335 ;;
-      *) die '该版本没有可用的校验值。' ;;
     esac
+    url="https://dl.nssurge.com/snell/snell-server-v${version}-linux-${arch}.zip"
     echo "正在下载 Snell $version ($arch)…"
-    curl -q -fsS --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 \
-      "https://dl.nssurge.com/snell/snell-server-v${version}-linux-${arch}.zip" -o "$work/server.zip"
-    printf '%s  %s\n' "$hash" "$work/server.zip" | sha256sum -c - ||
-      die '安装包 SHA-256 不匹配，已停止安装。'
+    code=$(curl -q -fsS --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 \
+      -w '%{http_code}' -o "$work/server.zip" "$url") || die '安装包下载失败，请检查版本、架构和网络。'
+    [[ $code == 200 && -s $work/server.zip ]] || die '下载响应异常，已停止安装。'
+    verify_archive "$url" "$hash"
     unzip -p "$work/server.zip" snell-server > "$work/server"
     [[ -s $work/server ]] || die '安装包中找不到服务端。'
   }
@@ -602,7 +678,7 @@ except ValueError:
     if [[ $version == 5.* ]]; then
       printf 'ipv6 = %s\nobfs = %s\n' "$ipv6" "$obfs"
       if [[ $obfs != off ]]; then printf 'obfs-host = %s\n' "$obfs_host"; fi
-    else
+    elif [[ $version == 6.* ]]; then
       printf 'dns-ip-preference = %s\nmode = %s\n' "$preference" "$mode"
     fi
   }
@@ -637,16 +713,15 @@ except ValueError:
       echo 'Snell 已安装，运行 snell 管理服务或 snell update 切换版本。'
       return
     fi
-    if (( ! fresh )); then
-      default_version=$(installed_version)
-    elif [[ -z $version ]]; then
-      local stable='' beta=''
+    local stable='' beta=''
+    dependencies
+    if [[ -z $version || $version == 1 || $version == 2 ]]; then
       load_releases
-      if supported_release "$stable"; then
-        default_version=$stable
-      else
-        echo '官网稳定版不可确认或未内置校验值，默认使用已校验的 5.0.1。'
+      if [[ -z $stable ]]; then
+        stable=5.0.1
+        echo '无法确认官网稳定版，正式版选项回退至内置校验的 5.0.1。'
       fi
+      if (( fresh )); then default_version=$stable; else default_version=$(installed_version); fi
     fi
     local systemd_version
     systemd_version=$(systemctl --version | awk 'NR==1 {print $2}')
@@ -665,19 +740,23 @@ except ValueError:
     fi
     [[ -z $name ]] || valid_name "$name" || die 'SNELL_NAME 格式无效。'
     if [[ -z $version ]]; then
-      read -rp "选择版本 1) 5.0.1  2) 6.0.0（测试版） [$default_version]：" version || die '未读取到版本。'
+      printf '[ 1]  正式版 %s\n[ 2]  测试版 %s\n' "$stable" "${beta:-未查询到}"
+      read -rp "请选择或输入版本号 [$default_version] > " version || die '未读取到版本。'
       version=${version:-$default_version}
     fi
     case $version in
-      1|5.0.1) version=5.0.1 ;;
-      2|6.0.0) version=6.0.0 ;;
-      *) die '请选择 1 或 2。' ;;
+      1) version=$stable ;;
+      2) version=$beta; [[ -n $version ]] || die '未查询到测试版，请输入明确的版本号。' ;;
+      *) version=${version#v} ;;
     esac
+    valid_release "$version" || die '请输入 Snell 5 及以上版本号，例如 6.0.1。'
+    if [[ $version != 5.* && $version != 6.* ]]; then
+      echo '新大版本可能存在兼容性差异，请核对官方配置说明和客户端版本。'
+    fi
     if (( ! fresh )); then
       port=$(value listen)
       port=${port##*:}
     fi
-    dependencies
     while true; do
       if [[ -z $port && $fresh == 1 ]]; then
         read -rp 'IPv4 监听端口（1024–65535，需自行放行）[2345]：' port || die '未读取到端口。'
@@ -836,7 +915,7 @@ except ValueError:
         *) die '无法生成节点，请检查 Snell v6 的 mode 设置。' ;;
       esac
       query+="&mode=$mode"
-    else
+    elif [[ $version == 5.* ]]; then
       obfs=$(value obfs)
       if [[ $obfs == tls || $obfs == http ]]; then
         obfs_host=$(value obfs-host)
