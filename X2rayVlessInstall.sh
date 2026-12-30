@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 vless_main() {
-VERSION="2.5.0"
+VERSION="2.5.1"
 BUILD_DATE="2026-12-30"
 
 set -Eeuo pipefail
@@ -64,6 +64,82 @@ vless_manager() {
 # 管理服务端版本。只在进入此功能时联网，不在日常菜单后台轮询。
 valid_release() {
   [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+}
+
+# 三个 GitHub 安装脚本各自内嵌此流程，便于单文件运行。
+# 仅在发布记录明确列出目标包且没有可用摘要时允许免确认安装。
+download_release_asset() {
+  local release=$1 tag=$2 url=$3 dest=$4 file=${3##*/}
+  local metadata expected sidecar digest actual rc
+  metadata=$(jq -esr --arg tag "$tag" --arg file "$file" '
+    select(length == 1) | .[0] | select(.tag_name == $tag and .draft != true)
+    | .assets | select(type == "array" and all(.[]; (.name | type) == "string"))
+    | [.[] | select(.name == $file)] as $pkg | select(($pkg | length) == 1)
+    | $pkg[0].digest as $d
+    | (if $d == null then "-"
+       elif ($d | test("^sha256:[0-9a-fA-F]{64}\\z")) then $d[7:] | ascii_downcase
+       else error("invalid SHA-256") end) as $hash
+    | [$hash, (.[] | .name | select(. == ($file+".sha256") or . == ($file+".dgst") or . == "SHA256SUMS"))]
+    | join(" ")' "$release") || die '官方发布记录、目标架构安装包或 SHA-256 摘要异常。'
+  expected=${metadata%% *}
+  # 只下载发布记录列出的校验文件。已列出但下载失败时不能降级为免校验。
+  local -a checks
+  read -r -a checks <<< "$metadata"
+  for sidecar in "${checks[@]:1}"; do
+    curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 \
+      --max-filesize 1048576 "${url%/*}/$sidecar" -o "$dest.checksum" || die '官方校验文件下载失败，已停止安装。'
+    if digest=$(parse_release_sha256 "$file" "$sidecar" "$dest.checksum"); then
+      [[ $expected == - || $expected == "$digest" ]] || die '官方 SHA-256 摘要冲突，已停止安装。'
+      expected=$digest
+    else
+      rc=$?
+      [[ $rc == 1 && $sidecar == SHA256SUMS ]] || die '官方校验文件无效或摘要冲突，已停止安装。'
+    fi
+  done
+
+  curl -qfSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 \
+    --max-time 300 "$url" -o "$dest" || die '安装包下载失败。'
+  [[ -s $dest ]] || die '下载的安装包为空。'
+  actual=$(sha256sum < "$dest") || die '无法计算下载包 SHA-256。'
+  actual=${actual%% *}
+  [[ $actual =~ ^[0-9a-f]{64}$ ]] || die '本地 SHA-256 结果无效。'
+  if [[ $expected != - ]]; then
+    [[ $actual == "$expected" ]] || die '安装包 SHA-256 不匹配，已停止安装。'
+    echo 'SHA-256 校验通过。'
+    return 0
+  fi
+  printf '下载地址：%s\n本地 SHA-256：%s\n' "$url" "$actual" >&2
+  echo '警告：未找到官方或内置 SHA-256 校验值，无法核实安装包完整性，将自动继续安装。' >&2
+}
+
+parse_release_sha256() {
+  LC_ALL=C awk -v file="$1" -v source="$2" '
+    BEGIN { manifest=(source=="SHA256SUMS") }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*(#|$)/ {next}
+    source ~ /\.dgst$/ && /^(MD5|SHA1|SHA2?-?(224|384|512))=/ {next}
+    {
+      name=file
+      if (!manifest && NF==1) digest=$1
+      else if (!manifest && NF==2 && $1 ~ /^SHA2?-?256=$/) digest=$2
+      else if (NF==2) { digest=$1; name=$2; sub(/^\*/, "", name) }
+      else if (NF==4 && $1=="SHA256" && $2 ~ /^\(.+\)$/ && $3=="=") {
+        name=substr($2,2,length($2)-2); digest=$4
+      } else { bad=1; next }
+      sub(/^\.\//, "", name)
+      if (length(digest)!=64 || digest ~ /[^a-fA-F0-9]/ || !length(name)) { bad=1; next }
+      entries++
+      if (name!=file) { if (!manifest) bad=1; next }
+      digest=tolower(digest)
+      if (found && result!=digest) bad=1
+      result=digest; found=1
+    }
+    END {
+      if (bad || !entries) exit 2
+      if (!found) exit 1
+      print result
+    }
+  ' "$3"
 }
 
 release_api() {
@@ -357,31 +433,58 @@ history_flow() {
   if [[ $choice == 4 ]]; then plan=fresh; fi
 }
 
-install_xray() {
-    info "安装/更新 Xray..."
-    local script_path log_path
-    script_path=$(mktemp)
-    log_path=$(mktemp)
+xray_archive() {
+    local machine
+    case "$(uname -m)" in
+        x86_64|amd64) machine=64 ;;
+        i386|i686) machine=32 ;;
+        arm64|aarch64|armv8) machine=arm64-v8a ;;
+        armv5tel|armv5tejl) machine=arm32-v5 ;;
+        armv6l|armv7|armv7l|armv8l)
+            machine=arm32-v5
+            if grep -Eq '^Features.*\bvfp\b' /proc/cpuinfo; then
+                if [[ $(uname -m) == armv6l ]]; then machine=arm32-v6; else machine=arm32-v7a; fi
+            fi ;;
+        loongarch64) machine=loong64 ;;
+        mips) machine=mips32 ;;
+        mipsle) machine=mips32le ;;
+        mips64)
+            machine=mips64
+            if LC_ALL=C lscpu | grep -q 'Little Endian'; then machine=mips64le; fi ;;
+        mips64le|ppc64|ppc64le|riscv64|s390x) machine=$(uname -m) ;;
+        *) die '不支持当前 Xray 架构。' ;;
+    esac
+    printf 'Xray-linux-%s.zip\n' "$machine"
+}
 
-    if ! curl -fsSL --connect-timeout 20 --max-time 180 "$XRAY_INSTALL_URL" -o "$script_path"; then
-        rm -f "$script_path" "$log_path"
-        die "下载 Xray 安装脚本失败。"
-    fi
+install_xray() (
+    local version=${1:-} work archive url
+    if [[ -z $version ]]; then version=$(latest_release) || die '无法获取 Xray 最新稳定版。'; fi
+    valid_release "$version" || die 'Xray 版本异常。'
+    archive=$(xray_archive) || exit 1
+    info "安装/更新 Xray v$version（$archive）..."
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    release_api "/tags/v$version" > "$work/release.json" || die '无法查询 Xray 官方发布记录。'
+    url="https://github.com/XTLS/Xray-core/releases/download/v$version/$archive"
+    download_release_asset "$work/release.json" "v$version" "$url" "$work/$archive"
 
-    if ! bash "$script_path" install "$@" >"$log_path" 2>&1; then
+    # 官方安装器直接使用刚检查过的 ZIP，避免再次下载或切换到其他版本。
+    curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 180 \
+        "$XRAY_INSTALL_URL" -o "$work/install.sh" || die "下载 Xray 安装脚本失败。"
+    [[ -s $work/install.sh ]] || die 'Xray 安装脚本为空。'
+    if ! bash "$work/install.sh" install --local "$work/$archive" >"$work/log" 2>&1; then
         warn "Xray 安装失败，最近日志："
-        tail -n 60 "$log_path" || true
-        rm -f "$script_path" "$log_path"
+        tail -n 60 "$work/log" || true
         die "Xray 安装失败。"
     fi
 
-    rm -f "$script_path" "$log_path"
     [ -x "$XRAY_BIN" ] || die "未找到 Xray 可执行文件：$XRAY_BIN"
     local xray_version
     xray_version=$("$XRAY_BIN" version 2>/dev/null || "$XRAY_BIN" -version 2>/dev/null || true)
     xray_version=${xray_version%%$'\n'*}
     ok "${xray_version:-Xray 已安装。}"
-}
+)
 
 ask_settings() {
     read -r -p "节点名称 [默认: My_VLESS]: " NODE_NAME
@@ -1327,9 +1430,7 @@ main() {
     require_root
     check_os
     local plan
-    local -a version_args=()
     if [[ -n ${1:-} ]]; then
-        version_args=(--version "v$1")
         history_flow version
     else
         history_flow
@@ -1340,7 +1441,7 @@ main() {
         preserve)
             [[ -s $XRAY_CONFIG ]] || die '没有可保留的 Xray 配置。'
             install_dependencies
-            install_xray --force "${version_args[@]}"
+            install_xray "${1:-}"
             test_xray_config "$XRAY_CONFIG" || die '现有配置校验失败，已保留原文件。'
             systemctl daemon-reload
             systemctl restart xray
@@ -1349,7 +1450,7 @@ main() {
             return ;;
     esac
     install_dependencies
-    install_xray "${version_args[@]}"
+    install_xray "${1:-}"
     ask_settings
     generate_values
     write_config

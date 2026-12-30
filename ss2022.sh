@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Version: 1.5.0 | Date: 2026-12-30
+# Version: 1.5.1 | Date: 2026-12-30
 set -Eeuo pipefail
 
 # One-click Shadowsocks 2022 installer for Linux.
 # Project: https://github.com/shadowsocks/shadowsocks-rust
 
 readonly APP="ss2022"
-readonly SCRIPT_VERSION="1.5.0"
+readonly SCRIPT_VERSION="1.5.1"
 readonly CONF_DIR="/etc/shadowsocks-rust"
 readonly CONF_FILE="${CONF_DIR}/config.json"
 readonly SERVICE_FILE="/etc/systemd/system/${APP}.service"
@@ -164,7 +164,7 @@ install_manager_command() (
       printf 'readonly %s=%q\n' "$key" "${!key}"
     done
     # 从内存里的函数生成完整管理命令，支持 bash <(curl ...) 和 curl | bash。
-    declare -f valid_release release_api latest_release load_releases core_version newer_release manage_versions apply_release log die prepare_cn_acl update_cn_acl unblock_cn get_node_name encode_node_name install_manager_command prompt choose_node_name write_config menu usage inspect_config history_flow ss_manager show_config show_node uninstall_server detect_arch install_tools install_server dispatch validate_config atomic_install backup_changes finish_changes restart_and_check main
+    declare -f valid_release parse_release_sha256 download_release_asset release_api latest_release load_releases core_version newer_release manage_versions apply_release log die prepare_cn_acl update_cn_acl unblock_cn get_node_name encode_node_name install_manager_command prompt choose_node_name write_config menu usage inspect_config history_flow ss_manager show_config show_node uninstall_server detect_arch install_tools install_server dispatch validate_config atomic_install backup_changes finish_changes restart_and_check main
     printf '\nif [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then main "$@"; fi\n'
   } > "$staged"
   bash -n "$staged"
@@ -293,6 +293,82 @@ ss_manager() {
 # 管理服务端版本。只在进入此功能时联网，不在日常菜单后台轮询。
 valid_release() {
   [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+}
+
+# 三个 GitHub 安装脚本各自内嵌此流程，便于单文件运行。
+# 仅在发布记录明确列出目标包且没有可用摘要时允许免确认安装。
+download_release_asset() {
+  local release=$1 tag=$2 url=$3 dest=$4 file=${3##*/}
+  local metadata expected sidecar digest actual rc
+  metadata=$(jq -esr --arg tag "$tag" --arg file "$file" '
+    select(length == 1) | .[0] | select(.tag_name == $tag and .draft != true)
+    | .assets | select(type == "array" and all(.[]; (.name | type) == "string"))
+    | [.[] | select(.name == $file)] as $pkg | select(($pkg | length) == 1)
+    | $pkg[0].digest as $d
+    | (if $d == null then "-"
+       elif ($d | test("^sha256:[0-9a-fA-F]{64}\\z")) then $d[7:] | ascii_downcase
+       else error("invalid SHA-256") end) as $hash
+    | [$hash, (.[] | .name | select(. == ($file+".sha256") or . == ($file+".dgst") or . == "SHA256SUMS"))]
+    | join(" ")' "$release") || die '官方发布记录、目标架构安装包或 SHA-256 摘要异常。'
+  expected=${metadata%% *}
+  # 只下载发布记录列出的校验文件。已列出但下载失败时不能降级为免校验。
+  local -a checks
+  read -r -a checks <<< "$metadata"
+  for sidecar in "${checks[@]:1}"; do
+    curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 \
+      --max-filesize 1048576 "${url%/*}/$sidecar" -o "$dest.checksum" || die '官方校验文件下载失败，已停止安装。'
+    if digest=$(parse_release_sha256 "$file" "$sidecar" "$dest.checksum"); then
+      [[ $expected == - || $expected == "$digest" ]] || die '官方 SHA-256 摘要冲突，已停止安装。'
+      expected=$digest
+    else
+      rc=$?
+      [[ $rc == 1 && $sidecar == SHA256SUMS ]] || die '官方校验文件无效或摘要冲突，已停止安装。'
+    fi
+  done
+
+  curl -qfSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 \
+    --max-time 300 "$url" -o "$dest" || die '安装包下载失败。'
+  [[ -s $dest ]] || die '下载的安装包为空。'
+  actual=$(sha256sum < "$dest") || die '无法计算下载包 SHA-256。'
+  actual=${actual%% *}
+  [[ $actual =~ ^[0-9a-f]{64}$ ]] || die '本地 SHA-256 结果无效。'
+  if [[ $expected != - ]]; then
+    [[ $actual == "$expected" ]] || die '安装包 SHA-256 不匹配，已停止安装。'
+    echo 'SHA-256 校验通过。'
+    return 0
+  fi
+  printf '下载地址：%s\n本地 SHA-256：%s\n' "$url" "$actual" >&2
+  echo '警告：未找到官方或内置 SHA-256 校验值，无法核实安装包完整性，将自动继续安装。' >&2
+}
+
+parse_release_sha256() {
+  LC_ALL=C awk -v file="$1" -v source="$2" '
+    BEGIN { manifest=(source=="SHA256SUMS") }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*(#|$)/ {next}
+    source ~ /\.dgst$/ && /^(MD5|SHA1|SHA2?-?(224|384|512))=/ {next}
+    {
+      name=file
+      if (!manifest && NF==1) digest=$1
+      else if (!manifest && NF==2 && $1 ~ /^SHA2?-?256=$/) digest=$2
+      else if (NF==2) { digest=$1; name=$2; sub(/^\*/, "", name) }
+      else if (NF==4 && $1=="SHA256" && $2 ~ /^\(.+\)$/ && $3=="=") {
+        name=substr($2,2,length($2)-2); digest=$4
+      } else { bad=1; next }
+      sub(/^\.\//, "", name)
+      if (length(digest)!=64 || digest ~ /[^a-fA-F0-9]/ || !length(name)) { bad=1; next }
+      entries++
+      if (name!=file) { if (!manifest) bad=1; next }
+      digest=tolower(digest)
+      if (found && result!=digest) bad=1
+      result=digest; found=1
+    }
+    END {
+      if (bad || !entries) exit 2
+      if (!found) exit 1
+      print result
+    }
+  ' "$3"
 }
 
 release_api() {
@@ -696,22 +772,10 @@ install_server() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
   archive="shadowsocks-v${version}.${target}.tar.xz"
-  local digest
   release_api "/tags/v$version" > "$work/release.json" || die '无法查询该版本。'
-  digest=$(jq -er --arg tag "v$version" --arg file "$archive" '
-    select(.tag_name==$tag and .draft!=true) | .assets[] | select(.name==$file)
-    | .digest // "unavailable"' "$work/release.json") || die '该版本没有当前架构的安装包。'
   url="https://github.com/shadowsocks/shadowsocks-rust/releases/download/v${version}/${archive}"
-  if [[ $digest == unavailable ]]; then
-    # 早期 Release 未提供 digest，使用同一版本下的官方校验文件。
-    curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 \
-      "$url.sha256" -o "$work/checksum" || die '此版本缺少可用的官方校验值。'
-    digest=sha256:$(awk 'NR==1 {print $1}' "$work/checksum")
-  fi
-  [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die '官方安装包摘要格式异常。'
   log "下载 shadowsocks-rust v${version}（${target}）"
-  curl -q --fail --location --retry 3 --connect-timeout 15 --max-time 300 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "${work}/${archive}" "$url"
-  printf '%s  %s\n' "${digest#sha256:}" "$work/$archive" | sha256sum -c - || die '下载包校验失败。'
+  download_release_asset "$work/release.json" "v$version" "$url" "$work/$archive"
   mkdir "${work}/unpack"
   tar -xJf "${work}/${archive}" -C "${work}/unpack"
   found="$(find "${work}/unpack" -type f -name ssserver -perm -u+x -print -quit)"
