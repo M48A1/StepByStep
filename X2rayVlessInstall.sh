@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 vless_main() {
-VERSION="2.4.17"
+VERSION="2.5.0"
 BUILD_DATE="2026-12-30"
 
 set -Eeuo pipefail
@@ -60,6 +60,114 @@ install_dependencies() {
 vless_manager() {
     grep -Fq 'vless-reality-info.txt' "$1" && grep -Fq 'manager_menu' "$1"
 }
+
+# 管理服务端版本。只在进入此功能时联网，不在日常菜单后台轮询。
+valid_release() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+}
+
+release_api() {
+  curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 \
+    "https://api.github.com/repos/XTLS/Xray-core/releases$1"
+}
+
+latest_release() {
+  local tag
+  tag=$(release_api /latest | jq -er 'select(.draft != true and .prerelease != true) | .tag_name') || return 1
+  valid_release "${tag#v}" || return 1
+  printf '%s\n' "${tag#v}"
+}
+
+load_releases() {
+  local tag
+  if ! command -v jq >/dev/null; then echo '查询版本需要 jq，请先安装 jq。' >&2; return 0; fi
+  stable=$(latest_release) || stable=''
+  if tag=$(release_api '?per_page=30' | jq -er '
+      [.[] | select(.draft == false and .prerelease == true and .published_at != null)]
+      | max_by(.published_at) | .tag_name // empty') && valid_release "${tag#v}"; then
+    beta=${tag#v}
+  fi
+}
+
+core_version() {
+  local raw
+  [[ -x $XRAY_BIN && ! -L $XRAY_BIN ]] && grep -aFq 'github.com/xtls/xray-core' "$XRAY_BIN" || return 0
+  raw=$("$XRAY_BIN" version 2>/dev/null) || return 0
+  if [[ $raw =~ ([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# 同一版本号下，正式版高于带预发布后缀的版本。
+newer_release() {
+  local a=${1%%-*} b=${2%%-*}
+  if [[ $a == "$b" ]]; then
+    [[ $1 != *-* && $2 == *-* ]]
+  else
+    [[ $(printf '%s\n' "$a" "$b" | LC_ALL=C sort -V | tail -n 1) == "$a" ]]
+  fi
+}
+
+manage_versions() {
+  local mode=$1 current stable beta target answer selection status refresh=1
+  while true; do
+    if (( refresh )); then
+      current=$(core_version) || current=''
+      stable='' beta=''
+      load_releases
+      if [[ -z $stable ]]; then status='无法获取稳定版，请检查网络或稍后重试'
+      elif [[ -z $current ]]; then status='未安装或当前版本无法识别'
+      elif [[ $current == "$stable" ]]; then status='已是最新稳定版'
+      elif newer_release "$stable" "$current"; then status='有新的稳定版'
+      else status='当前版本较新，自动升级不会降级'; fi
+      refresh=0
+    fi
+    printf '\n======== Xray 版本管理 ========\n'
+    printf '当前版本    %s\n最新稳定版  %s\n最近测试版  %s\n更新状态    %s\n' \
+      "${current:-未安装或未知}" "${stable:-查询失败}" "${beta:-未找到或查询失败}" "$status"
+
+    case $mode in
+      check) [[ -n $stable ]] || return 1; return 0 ;;
+      upgrade) selection=5 ;;
+      versions)
+        printf '%s\n' '[ 1]  安装最新稳定版
+[ 2]  安装最近测试版
+[ 3]  指定版本安装
+[ 4]  重新检查更新
+[ 5]  保留配置升级到更新的稳定版
+[ 0]  返回'
+        read -rp '请选择 > ' selection || return 0 ;;
+    esac
+    case $selection in
+      0|'') return 0 ;;
+      1) target=$stable ;;
+      2) target=$beta ;;
+      3) read -rp '请输入官方版本号（可带 v）> ' target || return 0
+         target=${target#v} ;;
+      4) refresh=1; continue ;;
+      5)
+        if [[ -z $current || -z $stable ]]; then
+          echo '版本信息不足，未执行升级。'
+          if [[ $mode == upgrade ]]; then return 1; fi
+          continue
+        fi
+        if ! newer_release "$stable" "$current"; then echo '无需升级。'; return 0; fi
+        target=$stable ;;
+      *) echo '无效选项。'; continue ;;
+    esac
+    if ! valid_release "$target"; then echo '没有可用版本或版本号格式无效。'; continue; fi
+
+    if [[ -n $current ]] && newer_release "$current" "$target"; then echo '注意：即将降级，旧版本可能不兼容当前配置。'; fi
+    if [[ $selection == 2 || $target == "$beta" || $target == *-* ]]; then echo '注意：目标为测试版本，可能不稳定。'; fi
+    printf '目标版本 %s。将保留已有节点配置，安装期间可能中断连接。\n' "$target"
+    read -rp '确认安装？[y/N] > ' answer || return 0
+    case $answer in y|Y|yes|YES) ;; *) echo '已取消。'; return 0 ;; esac
+    apply_release "$target"
+    return 0
+  done
+}
+
+apply_release() { main "$1"; }
 
 # 四个安装入口使用同一交互流程，内嵌以便单文件运行。
 history_flow() {
@@ -184,6 +292,11 @@ history_flow() {
     if [[ -n $loaded && ( $loaded != "$unit_path" || ! -f $unit_path ) ]]; then
       keep_path "$loaded" '其他位置管理的服务' conflict
     fi
+  fi
+  if [[ $request == version ]]; then
+    (( !blocked )) || die '检测到未知路径或配置冲突，已停止版本切换。'
+    if [[ -e $XRAY_BIN || -e $XRAY_CONFIG || -e "$unit_path" || -e $XRAY_INFO ]]; then plan=preserve; fi
+    return 0
   fi
   if (( !seen )); then
     if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
@@ -1158,20 +1271,21 @@ manager_menu() {
 [ 5]  停止服务
 [ 6]  重启服务
 [ 7]  查看日志
-[ 8]  修改 SNI
+[ 8]  版本管理
 [ 9]  修改端口
 [10]  修改 DNS
 [11]  修复 REALITY 配置
 [12]  启用 SNI 黑洞防护
-[13]  卸载
+[13]  修改 SNI
+[14]  卸载
 [ 0]  退出'
         read -rp '请选择 > ' choice || break
         case $choice in
             1) command_name=show ;; 2) command_name=qr ;; 3) command_name=status ;;
             4) command_name=start ;; 5) command_name=stop ;; 6) command_name=restart ;;
-            7) command_name=logs ;; 8) command_name=sni ;; 9) command_name=port ;;
+            7) command_name=logs ;; 8) command_name=versions ;; 9) command_name=port ;;
             10) command_name=dns ;; 11) command_name=repair ;; 12) command_name=blackhole ;;
-            13) command_name=uninstall ;;
+            13) command_name=sni ;; 14) command_name=uninstall ;;
             0) break ;; *) warn "无效选项"; continue ;;
         esac
         set +e
@@ -1186,6 +1300,7 @@ usage() {
 用法:
   bash X2rayVlessInstall.sh              首次安装/重装
   vless                打开管理菜单
+  vless versions        服务端版本管理（check 查询，upgrade 升级稳定版）
   vless show           查看节点信息
   vless start|stop|logs  启动、停止或查看日志
   vless qr             输出二维码
@@ -1212,14 +1327,20 @@ main() {
     require_root
     check_os
     local plan
-    history_flow
+    local -a version_args=()
+    if [[ -n ${1:-} ]]; then
+        version_args=(--version "v$1")
+        history_flow version
+    else
+        history_flow
+    fi
     case $plan in
         done) return 0 ;;
         refresh) dispatch update-manager; return ;;
         preserve)
             [[ -s $XRAY_CONFIG ]] || die '没有可保留的 Xray 配置。'
             install_dependencies
-            install_xray --force
+            install_xray --force "${version_args[@]}"
             test_xray_config "$XRAY_CONFIG" || die '现有配置校验失败，已保留原文件。'
             systemctl daemon-reload
             systemctl restart xray
@@ -1228,7 +1349,7 @@ main() {
             return ;;
     esac
     install_dependencies
-    install_xray
+    install_xray "${version_args[@]}"
     ask_settings
     generate_values
     write_config
@@ -1250,6 +1371,7 @@ dispatch() {
                 main
             fi
             ;;
+        versions|check|upgrade) require_root; manage_versions "$command_name" ;;
         install) main ;;
         uninstall) require_root; history_flow uninstall ;;
         menu) manager_menu ;;

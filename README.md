@@ -9,11 +9,39 @@
 | Snell | `snell` | `snell show` | `snell qr` |
 | Mieru | `mieru` | `mieru show` | `mieru qr` |
 
-主菜单前七项依次为查看节点和二维码、显示二维码、查看服务状态、启动、停止、重启、查看日志。输入 `0` 退出。四个命令都支持 `show`、`qr`、`status`、`start`、`stop`、`restart`、`logs`。
+主菜单前八项依次为查看节点和二维码、显示二维码、查看服务状态、启动、停止、重启、查看日志、版本管理。输入 `0` 退出。四个命令都支持 `show`、`qr`、`status`、`start`、`stop`、`restart`、`logs`。
 
 - 旧版 Snell 用户请注意，直接运行 `snell` 现在打开菜单。自动启动脚本中请使用 `snell start`。
 - 保留 `mieru-menu`。如果系统已有其他 `mieru` 命令，请使用 `mieru-menu`，例如 `mieru-menu qr`。
 - 二维码由服务器本地的 `qrencode` 生成。Snell 和 SS2022 可用 `SNELL_HOST=example.org snell qr` 和 `SS_HOST=example.org ss2022 qr` 指定公网地址。请替换示例域名。Mieru 仅为本机保存了密码的用户生成二维码，密码在外部修改后需同步更新。
+
+## 服务端版本管理
+
+四个主菜单都用 **第 8 项** 管理服务端版本。已有节点先用下方 `update-manager` 更新常驻菜单。版本管理显示本地服务端版本、最新稳定版、最近测试版和更新状态。打开普通管理菜单不会在后台检查版本。
+
+| 服务 | 版本菜单 | 只检查版本 | 确认后升级稳定版 |
+| --- | --- | --- | --- |
+| VLESS / Xray | `vless versions` | `vless check` | `vless upgrade` |
+| SS2022 | `ss2022 versions` | `ss2022 check` | `ss2022 upgrade` |
+| Snell | `snell versions` | `snell check` | `snell upgrade` |
+| Mieru / Mita | `mieru versions` | `mieru check` | `mieru upgrade` |
+
+| 选项 | 功能 |
+| --- | --- |
+| 1 | 安装官方最新稳定版，可重装或手动切回较早的稳定版本。 |
+| 2 | 安装最近的测试版。测试版可能早于稳定版，请核对目标版本。 |
+| 3 | 指定官方版本号，可带前缀 `v`。需要对应架构的官方安装包。 |
+| 4 | 刷新版本和更新状态。 |
+| 5 | 仅在稳定版高于本地版本时升级，保留已有配置。无法确认版本时停止。 |
+| 0 | 返回。 |
+
+版本切换需要输入 `y` 确认，可能短暂中断服务。新旧版本的配置或客户端协议可能不兼容。切换版本时不会自动执行旧安装清理。只更新菜单用 `update-manager`，升级服务端用 `upgrade`。旧命令 `ss2022 version` 仍显示管理脚本版本。
+
+- Xray、SS2022 和 Mieru 查询官方 GitHub Releases，默认安装最新稳定版。测试版取最近 30 条发布记录中标记为预发布且发布时间最晚的一条。API 限流或网络故障时可稍后重试。
+- SS2022 仍可用 `SS_VERSION` 固定安装版本，下载后核对官方 SHA-256 摘要或同版本校验文件。Mieru 根据官方发布记录校验 Mita 的 deb 包。
+- Snell 读取 Surge 官方更新记录，本地版本取自受管安装记录。只允许安装脚本内置校验值的 5.0.1、6.0.0。首次安装时若无法确认官网稳定版或尚未收录其校验值，默认选用 5.0.1 并提示。跨大版本后请检查客户端设置。
+
+本次主菜单调整将修改 SNI 移至 VLESS 第 13 项，安装或重新安装移至 SS2022 第 12 项，安装或初始化移至 Mieru 第 14 项。卸载入口分别为 VLESS 第 14 项、SS2022 第 13 项、Snell 第 9 项、Mieru 第 18 项。
 
 ## 已安装时只更新菜单
 

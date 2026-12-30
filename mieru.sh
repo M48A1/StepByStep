@@ -177,12 +177,18 @@ package(){
  local arch tag url hash
  arch=$(dpkg --print-architecture)
  [[ $arch == amd64 || $arch == arm64 ]] || die 架构不支持
- curl -fsSL --retry 3 https://api.github.com/repos/enfein/mieru/releases/latest -o "$tmp/release"
- tag=$(jq -er '.tag_name' "$tmp/release")
- [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 版本异常
+ local endpoint=/latest
+ if [[ -n ${1:-} ]];then
+   valid_release "$1" || die 版本异常
+   endpoint="/tags/v$1"
+ fi
+ release_api "$endpoint" >"$tmp/release" || die 无法查询官方版本
+ tag=$(jq -er 'select(.draft != true) | .tag_name' "$tmp/release")
+ valid_release "${tag#v}" || die 版本异常
+ if [[ -n ${1:-} && $tag != "v$1" ]];then die 目标版本不匹配;fi
  local file=mita_${tag#v}_$arch.deb
  hash=$(jq -er --arg f "$file" '.assets[]|select(.name==$f)|.digest|select(test("^sha256:[a-f0-9]{64}$"))' "$tmp/release") || die 无法获取官方校验值
- curl -fSL --retry 3 "https://github.com/enfein/mieru/releases/download/$tag/$file" -o "$tmp/mita.deb"
+ curl -qfSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 300 "https://github.com/enfein/mieru/releases/download/$tag/$file" -o "$tmp/mita.deb"
  echo "${hash#sha256:}  $tmp/mita.deb" | sha256sum -c -
  (umask 022; dpkg -i "$tmp/mita.deb")
  daemon
@@ -277,6 +283,7 @@ PY
  done <<<"$links"
 }
 action(){
+ if [[ $1 == versions ]];then manage_versions versions;return;fi
  if [[ $1 == uninstall ]];then history_flow uninstall;return;fi
  tmp=$(mktemp -d "$dir/.work.XXXXXXXX")
  trap 'rm -rf -- "$tmp"' EXIT
@@ -290,7 +297,10 @@ action(){
  auto=disable;if yes 开机自启？ y;then auto=enable;fi
  cfg=$(jq --arg n "$name" --slurpfile b <(echo "$bindings") '{portBindings:$b[0],users:[{name:$n,password:.keys[$n]}],loggingLevel:"INFO"}' <<<"$m")
  dns_policy
- if ! has mita;then yes 安装官方最新版？ y || exit 0;package;fi
+ if ! has mita;then
+   if [[ -z ${2:-} ]];then yes 安装官方最新版？ y || exit 0;fi
+   package "${2:-}"
+ fi
  mode=init;apply;resolver
  if [[ -t 1 ]];then show_qr;else echo '运行 mieru qr 查看二维码';fi;;
  show)
@@ -331,7 +341,7 @@ action(){
  stop) mita stop;;
  restart) daemon;if running;then mita stop;fi;mita start;;
  logs) journalctl -u mita -n 60 --no-pager;;
- update) yes 更新服务端可能断开连接，继续？ || exit 0;package;;
+
  autostart) printf '%s\n' '---- 开机自启 ----
 [1]  启用自启
 [2]  禁用自启'
@@ -344,6 +354,132 @@ action(){
  *) echo 无效选项;;
  esac
 }
+# 管理服务端版本。只在进入此功能时联网，不在日常菜单后台轮询。
+valid_release() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+}
+
+release_api() {
+  curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 \
+    "https://api.github.com/repos/enfein/mieru/releases$1"
+}
+
+latest_release() {
+  local tag
+  tag=$(release_api /latest | jq -er 'select(.draft != true and .prerelease != true) | .tag_name') || return 1
+  valid_release "${tag#v}" || return 1
+  printf '%s\n' "${tag#v}"
+}
+
+load_releases() {
+  local tag
+  if ! command -v jq >/dev/null; then echo '查询版本需要 jq，请先安装 jq。' >&2; return 0; fi
+  stable=$(latest_release) || stable=''
+  if tag=$(release_api '?per_page=30' | jq -er '
+      [.[] | select(.draft == false and .prerelease == true and .published_at != null)]
+      | max_by(.published_at) | .tag_name // empty') && valid_release "${tag#v}"; then
+    beta=${tag#v}
+  fi
+}
+
+core_version() {
+  local raw
+  has mita || return 0
+  raw=$(dpkg-query -W -f='${Version}' mita 2>/dev/null) || return 0
+  raw=${raw#*:}
+  raw=${raw%%-*}
+  if [[ $raw =~ ([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# 同一版本号下，正式版高于带预发布后缀的版本。
+newer_release() {
+  local a=${1%%-*} b=${2%%-*}
+  if [[ $a == "$b" ]]; then
+    [[ $1 != *-* && $2 == *-* ]]
+  else
+    [[ $(printf '%s\n' "$a" "$b" | LC_ALL=C sort -V | tail -n 1) == "$a" ]]
+  fi
+}
+
+manage_versions() {
+  local mode=$1 current stable beta target answer selection status refresh=1
+  while true; do
+    if (( refresh )); then
+      current=$(core_version) || current=''
+      stable='' beta=''
+      load_releases
+      if [[ -z $stable ]]; then status='无法获取稳定版，请检查网络或稍后重试'
+      elif [[ -z $current ]]; then status='未安装或当前版本无法识别'
+      elif [[ $current == "$stable" ]]; then status='已是最新稳定版'
+      elif newer_release "$stable" "$current"; then status='有新的稳定版'
+      else status='当前版本较新，自动升级不会降级'; fi
+      refresh=0
+    fi
+    printf '\n======== Mieru 版本管理 ========\n'
+    printf '当前版本    %s\n最新稳定版  %s\n最近测试版  %s\n更新状态    %s\n' \
+      "${current:-未安装或未知}" "${stable:-查询失败}" "${beta:-未找到或查询失败}" "$status"
+
+    case $mode in
+      check) [[ -n $stable ]] || return 1; return 0 ;;
+      upgrade) selection=5 ;;
+      versions)
+        printf '%s\n' '[ 1]  安装最新稳定版
+[ 2]  安装最近测试版
+[ 3]  指定版本安装
+[ 4]  重新检查更新
+[ 5]  保留配置升级到更新的稳定版
+[ 0]  返回'
+        read -rp '请选择 > ' selection || return 0 ;;
+    esac
+    case $selection in
+      0|'') return 0 ;;
+      1) target=$stable ;;
+      2) target=$beta ;;
+      3) read -rp '请输入官方版本号（可带 v）> ' target || return 0
+         target=${target#v} ;;
+      4) refresh=1; continue ;;
+      5)
+        if [[ -z $current || -z $stable ]]; then
+          echo '版本信息不足，未执行升级。'
+          if [[ $mode == upgrade ]]; then return 1; fi
+          continue
+        fi
+        if ! newer_release "$stable" "$current"; then echo '无需升级。'; return 0; fi
+        target=$stable ;;
+      *) echo '无效选项。'; continue ;;
+    esac
+    if ! valid_release "$target"; then echo '没有可用版本或版本号格式无效。'; continue; fi
+
+    if [[ -n $current ]] && newer_release "$current" "$target"; then echo '注意：即将降级，旧版本可能不兼容当前配置。'; fi
+    if [[ $selection == 2 || $target == "$beta" || $target == *-* ]]; then echo '注意：目标为测试版本，可能不稳定。'; fi
+    printf '目标版本 %s。将保留已有节点配置，安装期间可能中断连接。\n' "$target"
+    read -rp '确认安装？[y/N] > ' answer || return 0
+    case $answer in y|Y|yes|YES) ;; *) echo '已取消。'; return 0 ;; esac
+    apply_release "$target"
+    return 0
+  done
+}
+
+apply_release() (
+  local plan tmp was=no
+  history_flow version
+  if [[ $plan == fresh ]];then
+    main update-manager
+    action init "$1"
+    return
+  fi
+  [[ -s /etc/mita/server.conf.pb ]] || die '缺少 Mita 服务端配置，已停止。'
+  install -d -m700 "$dir"
+  tmp=$(mktemp -d "$dir/.work.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  if has mita && running; then was=yes; fi
+  package "$1"
+  if [[ $was == yes ]] && ! running; then mita start; fi
+  echo "Mita 已安装 v$1，保留原配置。"
+)
+
 # 四个安装入口使用同一交互流程，内嵌以便单文件运行。
 history_flow() {
   local request=${1:-install} choice answer path i stamp
@@ -462,6 +598,11 @@ history_flow() {
     inspect_cache "$dir"/.work.*/mita.deb
   }
   scan
+  if [[ $request == version ]]; then
+    (( !blocked )) || die '检测到未知路径或配置冲突，已停止版本切换。'
+    if [[ -n $package || -e /etc/mita/server.conf.pb || -e $dir/menu.json || -e $dir/node.txt ]]; then plan=preserve; fi
+    return 0
+  fi
   if (( !seen )); then
     if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
     return 0
@@ -552,6 +693,7 @@ install_menu(){
 }
 main(){
  (( EUID == 0 )) || die 请使用root运行
+ case ${1:-} in versions|check|upgrade) manage_versions "$1";return;; esac
  local plan=normal
  if [[ ${1:-} == uninstall ]];then history_flow uninstall;return;fi
  if [[ ${1:-} == install || ( $# == 0 && ! $0 -ef $bin ) ]];then
@@ -603,13 +745,13 @@ main(){
 [ 5]  停止服务
 [ 6]  重启服务
 [ 7]  查看日志
-[ 8]  安装或初始化
+[ 8]  版本管理
 [ 9]  修改名称和地址
 [10]  设置端口和协议
 [11]  修改账号密码
 [12]  添加用户
 [13]  删除用户
-[14]  更新服务端
+[14]  安装或初始化
 [15]  设置开机自启
 [16]  检测公网 IP
 [17]  设置 DNS
@@ -618,8 +760,8 @@ main(){
  read -rp '请选择 > ' k || break
  case $k in
   1) k=show;; 2) k=qr;; 3) k=status;; 4) k=start;; 5) k=stop;; 6) k=restart;; 7) k=logs;;
-  8) k=init;; 9) k=label;; 10) k=ports;; 11) k=password;; 12) k=add;; 13) k=remove;;
-  14) k=update;; 15) k=autostart;; 16) k=ip;; 17) k=dns;; 18) k=uninstall;;
+  8) k=versions;; 9) k=label;; 10) k=ports;; 11) k=password;; 12) k=add;; 13) k=remove;;
+  14) k=init;; 15) k=autostart;; 16) k=ip;; 17) k=dns;; 18) k=uninstall;;
   0) break;; *) echo 无效选项;continue;;
  esac
  fi

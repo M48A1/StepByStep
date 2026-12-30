@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Version: 1.4.7 | Date: 2026-12-30
+# Version: 1.5.0 | Date: 2026-12-30
 set -Eeuo pipefail
 
 # One-click Shadowsocks 2022 installer for Linux.
 # Project: https://github.com/shadowsocks/shadowsocks-rust
 
 readonly APP="ss2022"
-readonly SCRIPT_VERSION="1.4.7"
+readonly SCRIPT_VERSION="1.5.0"
 readonly CONF_DIR="/etc/shadowsocks-rust"
 readonly CONF_FILE="${CONF_DIR}/config.json"
 readonly SERVICE_FILE="/etc/systemd/system/${APP}.service"
@@ -164,7 +164,7 @@ install_manager_command() (
       printf 'readonly %s=%q\n' "$key" "${!key}"
     done
     # 从内存里的函数生成完整管理命令，支持 bash <(curl ...) 和 curl | bash。
-    declare -f log die prepare_cn_acl update_cn_acl unblock_cn get_node_name encode_node_name install_manager_command prompt choose_node_name write_config menu usage inspect_config history_flow ss_manager show_config show_node uninstall_server detect_arch install_tools install_server dispatch validate_config atomic_install backup_changes finish_changes restart_and_check main
+    declare -f valid_release release_api latest_release load_releases core_version newer_release manage_versions apply_release log die prepare_cn_acl update_cn_acl unblock_cn get_node_name encode_node_name install_manager_command prompt choose_node_name write_config menu usage inspect_config history_flow ss_manager show_config show_node uninstall_server detect_arch install_tools install_server dispatch validate_config atomic_install backup_changes finish_changes restart_and_check main
     printf '\nif [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then main "$@"; fi\n'
   } > "$staged"
   bash -n "$staged"
@@ -219,18 +219,19 @@ menu() {
 [ 5]  停止服务
 [ 6]  重启服务
 [ 7]  查看日志
-[ 8]  安装或重新安装
+[ 8]  版本管理
 [ 9]  检查或删除配置
 [10]  启用或更新大陆来源 IP 屏蔽（重启服务）
 [11]  解除大陆来源 IP 屏蔽（重启服务）
-[12]  卸载
+[12]  安装或重新安装
+[13]  卸载
 [ 0]  退出'
     prompt '请选择 > ' action
     case "$action" in
       1) command_name=show ;; 2) command_name=qr ;; 3) command_name=status ;;
       4) command_name=start ;; 5) command_name=stop ;; 6) command_name=restart ;;
-      7) command_name=logs ;; 8) command_name=install ;; 9) command_name=config ;;
-      10) command_name=block-cn ;; 11) command_name=unblock-cn ;; 12) command_name=uninstall ;;
+      7) command_name=logs ;; 8) command_name=versions ;; 9) command_name=config ;;
+      10) command_name=block-cn ;; 11) command_name=unblock-cn ;; 12) command_name=install ;; 13) command_name=uninstall ;;
       0) break ;; *) echo '无效选项'; continue ;;
     esac
     set +e
@@ -244,6 +245,7 @@ usage() {
   cat <<EOF
 用法：
   ss2022                 打开管理菜单
+  ss2022 versions        服务端版本管理（check 查询，upgrade 升级稳定版）
   ss2022 start|stop      启动或停止服务
   ss2022 qr              显示链接和二维码
   ss2022 show            显示节点配置和二维码
@@ -287,6 +289,114 @@ inspect_config() {
 ss_manager() {
   grep -Fq 'shadowsocks-rust' "$1" && grep -Fq 'install_manager_command' "$1" && grep -q 'ss2022' "$1"
 }
+
+# 管理服务端版本。只在进入此功能时联网，不在日常菜单后台轮询。
+valid_release() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+}
+
+release_api() {
+  curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 \
+    "https://api.github.com/repos/shadowsocks/shadowsocks-rust/releases$1"
+}
+
+latest_release() {
+  local tag
+  tag=$(release_api /latest | jq -er 'select(.draft != true and .prerelease != true) | .tag_name') || return 1
+  valid_release "${tag#v}" || return 1
+  printf '%s\n' "${tag#v}"
+}
+
+load_releases() {
+  local tag
+  if ! command -v jq >/dev/null; then echo '查询版本需要 jq，请先安装 jq。' >&2; return 0; fi
+  stable=$(latest_release) || stable=''
+  if tag=$(release_api '?per_page=30' | jq -er '
+      [.[] | select(.draft == false and .prerelease == true and .published_at != null)]
+      | max_by(.published_at) | .tag_name // empty') && valid_release "${tag#v}"; then
+    beta=${tag#v}
+  fi
+}
+
+core_version() {
+  local raw
+  [[ -x $BIN && ! -L $BIN ]] && grep -aiq 'shadowsocks' "$BIN" || return 0
+  raw=$("$BIN" --version 2>/dev/null) || return 0
+  if [[ $raw =~ ([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# 同一版本号下，正式版高于带预发布后缀的版本。
+newer_release() {
+  local a=${1%%-*} b=${2%%-*}
+  if [[ $a == "$b" ]]; then
+    [[ $1 != *-* && $2 == *-* ]]
+  else
+    [[ $(printf '%s\n' "$a" "$b" | LC_ALL=C sort -V | tail -n 1) == "$a" ]]
+  fi
+}
+
+manage_versions() {
+  local mode=$1 current stable beta target answer selection status refresh=1
+  while true; do
+    if (( refresh )); then
+      current=$(core_version) || current=''
+      stable='' beta=''
+      load_releases
+      if [[ -z $stable ]]; then status='无法获取稳定版，请检查网络或稍后重试'
+      elif [[ -z $current ]]; then status='未安装或当前版本无法识别'
+      elif [[ $current == "$stable" ]]; then status='已是最新稳定版'
+      elif newer_release "$stable" "$current"; then status='有新的稳定版'
+      else status='当前版本较新，自动升级不会降级'; fi
+      refresh=0
+    fi
+    printf '\n======== SS2022 版本管理 ========\n'
+    printf '当前版本    %s\n最新稳定版  %s\n最近测试版  %s\n更新状态    %s\n' \
+      "${current:-未安装或未知}" "${stable:-查询失败}" "${beta:-未找到或查询失败}" "$status"
+
+    case $mode in
+      check) [[ -n $stable ]] || return 1; return 0 ;;
+      upgrade) selection=5 ;;
+      versions)
+        printf '%s\n' '[ 1]  安装最新稳定版
+[ 2]  安装最近测试版
+[ 3]  指定版本安装
+[ 4]  重新检查更新
+[ 5]  保留配置升级到更新的稳定版
+[ 0]  返回'
+        read -rp '请选择 > ' selection || return 0 ;;
+    esac
+    case $selection in
+      0|'') return 0 ;;
+      1) target=$stable ;;
+      2) target=$beta ;;
+      3) read -rp '请输入官方版本号（可带 v）> ' target || return 0
+         target=${target#v} ;;
+      4) refresh=1; continue ;;
+      5)
+        if [[ -z $current || -z $stable ]]; then
+          echo '版本信息不足，未执行升级。'
+          if [[ $mode == upgrade ]]; then return 1; fi
+          continue
+        fi
+        if ! newer_release "$stable" "$current"; then echo '无需升级。'; return 0; fi
+        target=$stable ;;
+      *) echo '无效选项。'; continue ;;
+    esac
+    if ! valid_release "$target"; then echo '没有可用版本或版本号格式无效。'; continue; fi
+
+    if [[ -n $current ]] && newer_release "$current" "$target"; then echo '注意：即将降级，旧版本可能不兼容当前配置。'; fi
+    if [[ $selection == 2 || $target == "$beta" || $target == *-* ]]; then echo '注意：目标为测试版本，可能不稳定。'; fi
+    printf '目标版本 %s。将保留已有节点配置，安装期间可能中断连接。\n' "$target"
+    read -rp '确认安装？[y/N] > ' answer || return 0
+    case $answer in y|Y|yes|YES) ;; *) echo '已取消。'; return 0 ;; esac
+    apply_release "$target"
+    return 0
+  done
+}
+
+apply_release() { install_server "$1"; }
 
 # 四个安装入口使用同一交互流程，内嵌以便单文件运行。
 history_flow() {
@@ -374,6 +484,11 @@ history_flow() {
     if [[ -n $loaded && ( $loaded != "$unit_path" || ! -f $unit_path ) ]]; then
       keep_path "$loaded" '其他位置管理的服务' conflict
     fi
+  fi
+  if [[ $request == version ]]; then
+    (( !blocked )) || die '检测到未知路径或配置冲突，已停止版本切换。'
+    if [[ -e $BIN || -e $CONF_FILE || -e $SERVICE_FILE || -e $CONF_DIR/node-name || -e $CONF_DIR/cn-block.acl ]]; then plan=preserve; fi
+    return 0
   fi
   if (( !seen )); then
     if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
@@ -527,10 +642,10 @@ install_tools() {
   case "$id" in
     debian|ubuntu|linuxmint)
       apt-get update
-      DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates openssl python3 qrencode tar xz-utils
+      DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates openssl python3 jq qrencode tar xz-utils
       ;;
     rocky|almalinux|centos|rhel|fedora)
-      (command -v dnf >/dev/null && dnf install -y curl ca-certificates openssl python3 tar xz) || yum install -y curl ca-certificates openssl python3 tar xz
+      (command -v dnf >/dev/null && dnf install -y curl ca-certificates openssl python3 jq tar xz) || yum install -y curl ca-certificates openssl python3 jq tar xz
       if command -v dnf >/dev/null; then
         dnf install -y qrencode || log 'qrencode 安装失败，将只输出节点链接'
       else
@@ -543,27 +658,30 @@ install_tools() {
       command -v python3 >/dev/null || die "请先安装 python3"
       ;;
   esac
+  command -v jq >/dev/null || die '请先安装 jq'
   command -v tar >/dev/null || die '缺少 tar，请安装后重试'
   command -v xz >/dev/null || die '缺少 xz：Debian/Ubuntu 请安装 xz-utils，RHEL/Fedora 请安装 xz'
 }
 
 install_server() (
   set -Eeuo pipefail
-  local version="${SS_VERSION:-1.25.0}" port="${SS_PORT:-$DEFAULT_PORT}" method="${SS_METHOD:-$DEFAULT_METHOD}"
+  local version="${1:-${SS_VERSION:-}}" port="${SS_PORT:-$DEFAULT_PORT}" method="${SS_METHOD:-$DEFAULT_METHOD}"
   work='' changed=0 committed=0 was_active=0 was_enabled=0
   local node_name target archive url found
   change_paths=()
   log "SS2022 安装脚本版本：v${SCRIPT_VERSION}"
-  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'SS_VERSION 格式应为 1.25.0'
+  version=${version#v}
+  if [[ -n $version ]]; then valid_release "$version" || die 'SS_VERSION 格式应为 1.25.0'; fi
   local plan
-  history_flow
+  if [[ -n ${1:-} ]]; then history_flow version; else history_flow; fi
   case $plan in
     done) return 0 ;;
     refresh) dispatch update-manager; return ;;
     preserve) [[ -s $CONF_FILE ]] || die '没有可保留的 SS2022 配置。'; validate_config "$CONF_FILE" ;;
   esac
-  log "即将安装 shadowsocks-rust：v${version}"
   install_tools
+  if [[ -z $version ]]; then version=$(latest_release) || die '无法获取官方最新稳定版，已停止。'; fi
+  log "即将安装 shadowsocks-rust：v${version}"
   if [[ $plan == fresh ]]; then
     [[ "$port" =~ ^[0-9]{1,5}$ ]] || die 'SS_PORT 必须是 1-65535 的端口'
     port="$((10#$port))"
@@ -578,9 +696,22 @@ install_server() (
   trap 'exit 130' INT
   trap 'exit 143' TERM
   archive="shadowsocks-v${version}.${target}.tar.xz"
+  local digest
+  release_api "/tags/v$version" > "$work/release.json" || die '无法查询该版本。'
+  digest=$(jq -er --arg tag "v$version" --arg file "$archive" '
+    select(.tag_name==$tag and .draft!=true) | .assets[] | select(.name==$file)
+    | .digest // "unavailable"' "$work/release.json") || die '该版本没有当前架构的安装包。'
   url="https://github.com/shadowsocks/shadowsocks-rust/releases/download/v${version}/${archive}"
+  if [[ $digest == unavailable ]]; then
+    # 早期 Release 未提供 digest，使用同一版本下的官方校验文件。
+    curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 \
+      "$url.sha256" -o "$work/checksum" || die '此版本缺少可用的官方校验值。'
+    digest=sha256:$(awk 'NR==1 {print $1}' "$work/checksum")
+  fi
+  [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die '官方安装包摘要格式异常。'
   log "下载 shadowsocks-rust v${version}（${target}）"
-  curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 --proto '=https' --tlsv1.2 -o "${work}/${archive}" "$url"
+  curl -q --fail --location --retry 3 --connect-timeout 15 --max-time 300 --proto '=https' --proto-redir '=https' --tlsv1.2 -o "${work}/${archive}" "$url"
+  printf '%s  %s\n' "${digest#sha256:}" "$work/$archive" | sha256sum -c - || die '下载包校验失败。'
   mkdir "${work}/unpack"
   tar -xJf "${work}/${archive}" -C "${work}/unpack"
   found="$(find "${work}/unpack" -type f -name ssserver -perm -u+x -print -quit)"
@@ -656,9 +787,10 @@ dispatch() {
     restart) systemctl restart "${APP}.service" && log '服务已重启' ;;
     logs) journalctl -u "${APP}.service" -n 80 --no-pager ;;
     config) inspect_config ;;
+    versions|check|upgrade) manage_versions "$command_name" ;;
     install) install_server ;;
     update-manager)
-      if ! command -v qrencode >/dev/null; then install_tools; fi
+      if ! command -v qrencode >/dev/null || ! command -v jq >/dev/null; then install_tools; fi
       install_manager_command ;;
     unblock-cn)
       unblock_cn

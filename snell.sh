@@ -27,6 +27,7 @@ snell_main() {
 节点名称：安装时输入，回车默认 SIN。也可通过 SNELL_NAME 指定。
 snell                 打开管理菜单
 snell menu            打开管理菜单
+snell versions        服务端版本管理（check 查询，upgrade 升级稳定版）
 snell start|stop|restart|status|logs
 snell show            查看节点、Surge 配置和二维码（包含密钥）
 snell qr              显示节点链接和二维码
@@ -79,6 +80,133 @@ HELP
       *) return 1 ;;
     esac
   }
+
+# 管理服务端版本。只在进入此功能时联网，不在日常菜单后台轮询。
+valid_release() {
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?$ ]]
+}
+
+# 官方以 Markdown 发布更新记录。仅解析明确的版本标题，下载仍需内置校验值。
+load_releases() {
+  local releases channel number
+  releases=$(curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 20 \
+    'https://kb.nssurge.com/surge-knowledge-base/zh/release-notes/snell.md' |
+    awk '
+      function emit() {
+        if (version != "") print (preview ? "beta" : "stable"), version
+      }
+      /^### v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$)/ {
+        emit(); version=substr($2,2); preview=0
+      }
+      /[Bb]eta|[Aa]lpha|测试阶段|测试版|预发布/ {preview=1}
+      END {emit()}
+    ') || return 0
+  while read -r channel number; do
+    valid_release "$number" || continue
+    if [[ $channel == stable && -z $stable ]]; then stable=$number; fi
+    if [[ $channel == beta && -z $beta ]]; then beta=$number; fi
+  done <<< "$releases"
+}
+
+supported_release() {
+  [[ $1 == 5.0.1 || $1 == 6.0.0 ]]
+}
+
+core_version() {
+  local raw
+  [[ -x $bin ]] || return 0
+  raw=$(installed_version 2>/dev/null) || return 0
+  if [[ $raw =~ ([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+([.-][a-zA-Z0-9]+)*)?) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# 同一版本号下，正式版高于带预发布后缀的版本。
+newer_release() {
+  local a=${1%%-*} b=${2%%-*}
+  if [[ $a == "$b" ]]; then
+    [[ $1 != *-* && $2 == *-* ]]
+  else
+    [[ $(printf '%s\n' "$a" "$b" | LC_ALL=C sort -V | tail -n 1) == "$a" ]]
+  fi
+}
+
+manage_versions() {
+  local mode=$1 current stable beta target answer selection status refresh=1
+  while true; do
+    if (( refresh )); then
+      current=$(core_version) || current=''
+      stable='' beta=''
+      load_releases
+      if [[ -z $stable ]]; then status='无法获取稳定版，请检查网络或稍后重试'
+      elif [[ -z $current ]]; then status='未安装或当前版本无法识别'
+      elif [[ $current == "$stable" ]]; then status='已是最新稳定版'
+      elif newer_release "$stable" "$current"; then status='有新的稳定版'
+      else status='当前版本较新，自动升级不会降级'; fi
+      refresh=0
+    fi
+    printf '\n======== Snell 版本管理 ========\n'
+    printf '当前版本    %s\n最新稳定版  %s\n最近测试版  %s\n更新状态    %s\n' \
+      "${current:-未安装或未知}" "${stable:-查询失败}" "${beta:-未找到或查询失败}" "$status"
+    echo '可安装的已校验版本：5.0.1、6.0.0。'
+    if [[ -n $stable ]] && ! supported_release "$stable"; then
+      echo '官网稳定版尚未内置校验值，请先更新管理脚本。'
+    fi
+    case $mode in
+      check) [[ -n $stable ]] || return 1; return 0 ;;
+      upgrade) selection=5 ;;
+      versions)
+        printf '%s\n' '[ 1]  安装最新稳定版
+[ 2]  安装最近测试版
+[ 3]  指定版本安装
+[ 4]  重新检查更新
+[ 5]  保留配置升级到更新的稳定版
+[ 0]  返回'
+        read -rp '请选择 > ' selection || return 0 ;;
+    esac
+    case $selection in
+      0|'') return 0 ;;
+      1) target=$stable ;;
+      2) target=$beta ;;
+      3) read -rp '请输入官方版本号（可带 v）> ' target || return 0
+         target=${target#v} ;;
+      4) refresh=1; continue ;;
+      5)
+        if [[ -z $current || -z $stable ]]; then
+          echo '版本信息不足，未执行升级。'
+          if [[ $mode == upgrade ]]; then return 1; fi
+          continue
+        fi
+        if ! newer_release "$stable" "$current"; then echo '无需升级。'; return 0; fi
+        target=$stable ;;
+      *) echo '无效选项。'; continue ;;
+    esac
+    if ! valid_release "$target"; then echo '没有可用版本或版本号格式无效。'; continue; fi
+    if ! supported_release "$target"; then
+      echo '未内置该版本的官方安装包校验值，未安装。'
+      if [[ $mode == upgrade ]]; then return 1; fi
+      continue
+    fi
+    if [[ -n $current ]] && newer_release "$current" "$target"; then echo '注意：即将降级，旧版本可能不兼容当前配置。'; fi
+    if [[ $selection == 2 || $target == "$beta" || $target == *-* || ( -z $stable && $target == 6.0.0 ) ]]; then echo '注意：目标为测试版本，可能不稳定。'; fi
+    printf '目标版本 %s。将保留已有节点配置，安装期间可能中断连接。\n' "$target"
+    read -rp '确认安装？[y/N] > ' answer || return 0
+    case $answer in y|Y|yes|YES) ;; *) echo '已取消。'; return 0 ;; esac
+    apply_release "$target"
+    return 0
+  done
+}
+
+apply_release() {
+  local plan
+  history_flow version
+  if [[ $plan == preserve ]]; then
+    managed && [[ -s $conf ]] || die '缺少受管的 Snell 配置，已停止。'
+    SNELL_VERSION=$1 install_server update
+  else
+    SNELL_VERSION=$1 install_server install
+  fi
+}
 
 # 四个安装入口使用同一交互流程，内嵌以便单文件运行。
 history_flow() {
@@ -190,6 +318,11 @@ history_flow() {
     if [[ -n $loaded && ( $loaded != "$unit_path" || ! -f $unit_path ) ]]; then
       keep_path "$loaded" '其他位置管理的服务' conflict
     fi
+  fi
+  if [[ $request == version ]]; then
+    (( !blocked )) || die '检测到未知路径或配置冲突，已停止版本切换。'
+    if [[ -e $bin || -e $unit || -e $conf ]]; then plan=preserve; fi
+    return 0
   fi
   if (( !seen )); then
     if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
@@ -504,7 +637,17 @@ except ValueError:
       echo 'Snell 已安装，运行 snell 管理服务或 snell update 切换版本。'
       return
     fi
-    if (( ! fresh )); then default_version=$(installed_version); fi
+    if (( ! fresh )); then
+      default_version=$(installed_version)
+    elif [[ -z $version ]]; then
+      local stable='' beta=''
+      load_releases
+      if supported_release "$stable"; then
+        default_version=$stable
+      else
+        echo '官网稳定版不可确认或未内置校验值，默认使用已校验的 5.0.1。'
+      fi
+    fi
     local systemd_version
     systemd_version=$(systemctl --version | awk 'NR==1 {print $2}')
     [[ $systemd_version =~ ^[0-9]+$ ]] && (( systemd_version >= 247 )) ||
@@ -728,7 +871,7 @@ except ValueError:
   [[ $# -le 1 ]] || die '请运行 snell help 查看用法。'
   case $action in
     help|-h|--help) usage; return ;;
-    ''|install|menu|start|stop|restart|status|logs|info|show|qr|update-manager|update|uninstall) ;;
+    ''|install|menu|start|stop|restart|status|logs|info|show|qr|versions|check|upgrade|update-manager|update|uninstall) ;;
     *) usage >&2; exit 2 ;;
   esac
   if [[ -z $action && ${0##*/} == snell ]]; then action=menu; fi
@@ -756,11 +899,12 @@ except ValueError:
   fi
   if (( legacy )); then files+=("$meta" "$legacy_client"); fi
   case $action in
-    install|uninstall|update-manager|menu) ;;
+    install|uninstall|update-manager|menu|versions|check|upgrade) ;;
     *) managed || die '未找到由本脚本安装的 Snell 服务。' ;;
   esac
   run_action() {
     case $1 in
+      versions|check|upgrade) manage_versions "$1" ;;
       install|update) install_server "$1" ;;
       update-manager) update_manager ;;
       start|restart) start_service "$1" ;;
@@ -785,14 +929,14 @@ except ValueError:
 [ 5]  停止服务
 [ 6]  重启服务
 [ 7]  查看日志
-[ 8]  更新或切换版本
+[ 8]  版本管理
 [ 9]  卸载
 [ 0]  退出'
     read -rp '请选择 > ' choice || break
     case $choice in
       1) action=show ;; 2) action=qr ;; 3) action=status ;;
       4) action=start ;; 5) action=stop ;; 6) action=restart ;;
-      7) action=logs ;; 8) action=update ;; 9) action=uninstall ;;
+      7) action=logs ;; 8) action=versions ;; 9) action=uninstall ;;
       0) break ;; *) echo '无效选项'; continue ;;
     esac
     set +e
@@ -800,7 +944,7 @@ except ValueError:
       set -e
       exec 9>/run/snell-installer.lock
       flock -n 9 || die '另一个 Snell 操作正在进行。'
-      if [[ $action != uninstall ]]; then managed || die '未找到 Snell 服务。'; fi
+      if [[ $action != uninstall && $action != versions ]]; then managed || die '未找到 Snell 服务。'; fi
       run_action "$action" --no-pager
     )
     set -e
