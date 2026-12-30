@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 vless_main() {
-VERSION="2.4.16"
+VERSION="2.4.17"
 BUILD_DATE="2026-12-30"
 
 set -Eeuo pipefail
@@ -57,24 +57,191 @@ install_dependencies() {
     apt-get install -y curl jq openssl iproute2 ca-certificates qrencode dnsutils
 }
 
-remove_old_config() {
-    if [ ! -f "$XRAY_CONFIG" ]; then
-        return
-    fi
+vless_manager() {
+    grep -Fq 'vless-reality-info.txt' "$1" && grep -Fq 'manager_menu' "$1"
+}
 
-    warn "检测到旧配置：$XRAY_CONFIG"
-    read -r -p "是否删除旧配置并继续？(y/n): " answer
-    case "$answer" in
-        y|Y)
-            rm -f "$XRAY_CONFIG"
-            rm -f "$XRAY_INFO" "$XRAY_QR"
-            ok "旧配置、节点信息和二维码已删除。"
-            ;;
-        *)
-            warn "已取消，旧配置未修改。"
-            exit 0
-            ;;
-    esac
+# 四个安装入口使用同一交互流程，内嵌以便单文件运行。
+history_flow() {
+  local request=${1:-install} choice answer path i stamp
+  local blocked=0 menu_busy=0 seen=0 service_name='' unit_path='' manager_path=''
+  local -a paths=() labels=() stamps=() dirs=()
+  plan=fresh
+  exists() { [[ -e $1 || -L $1 ]]; }
+  regular() {
+    [[ -f $1 && ! -L $1 && $(readlink -m -- "$1") == "$1" ]]
+  }
+  keep_path() {
+    printf '  [保留] %q  %s\n' "$1" "$2"
+    seen=1
+    if [[ ${3:-} == conflict ]]; then blocked=1; fi
+    if [[ $1 == "$manager_path" ]]; then menu_busy=1; fi
+  }
+  remember() {
+    local id
+    id=$(stat -c '%d:%i:%f' -- "$2") || die '文件已发生变化，请重试。'
+    paths+=("$2"); labels+=("$1"); stamps+=("$id")
+    printf '  [%s] %q\n' "$1" "$2"
+    seen=1
+  }
+  # 第三个参数是仅检查文件内容的函数，不执行待识别的旧程序。
+  inspect() {
+    local kind=$1 file=$2 check=${3:-:}
+    exists "$file" || return 0
+    if regular "$file" && "$check" "$file"; then
+      remember "$kind" "$file"
+    else
+      keep_path "$file" '来源不明或路径异常' "${4:-conflict}"
+    fi
+  }
+  check_dir() {
+    local d=$1
+    if exists "$d" && [[ ! -d $d || -L $d || $(readlink -m -- "$d") != "$d" ]]; then
+      keep_path "$d" '目录异常' conflict
+    elif [[ -d $d ]]; then
+      dirs+=("$d")
+    fi
+  }
+  inspect_cache() {
+    local file
+    for file in "$@"; do
+      exists "$file" || continue
+      if regular "$file" && [[ -O $file ]] && cache_matches "$file"; then
+        remember 安装包或缓存 "$file"
+      else
+        keep_path "$file" '未确认归属'
+      fi
+    done
+  }
+  scan() {
+    local p root
+    manager_path=$MANAGER_BIN
+    service_name=xray.service
+    unit_path=/etc/systemd/system/xray.service
+    local confdir=${XRAY_CONFIG%/*} u
+    vless_config() {
+      jq -e '([.inbounds[] | select(.protocol=="vless")]|length)==1 and
+        any(.inbounds[]; .protocol=="vless" and .streamSettings.security=="reality"
+          and (.tag=="vless-reality" or ((.settings.clients[0].email // "")|endswith("@vless-reality"))))
+        and all(.inbounds[]; (.protocol=="vless" and .streamSettings.security=="reality")
+          or .tag=="reality-sni-gate" or .tag=="reality-target-gate")' "$1" >/dev/null 2>&1
+    }
+    xray_unit() {
+      grep -Fxq "ExecStart=$XRAY_BIN run -config $XRAY_CONFIG" "$1" ||
+        grep -Fxq "ExecStart=$XRAY_BIN run -config $confdir/%i.json" "$1"
+    }
+    xray_binary() { grep -aFq 'github.com/xtls/xray-core' "$1"; }
+    vless_info() { grep -q '^vless://' "$1"; }
+    qr_file() { [[ $(od -An -tx1 -N8 "$1" | tr -d ' ') == 89504e470d0a1a0a ]]; }
+    cache_matches() {
+      if command -v unzip >/dev/null; then
+        unzip -Z1 "$1" 2>/dev/null | grep -Ex '(\./)?xray' >/dev/null
+      else
+        python3 -c 'import sys,zipfile;sys.exit("xray" not in zipfile.ZipFile(sys.argv[1]).namelist())' "$1" 2>/dev/null
+      fi
+    }
+    check_dir "$confdir"
+    check_dir "$XRAY_LOG_DIR"
+    inspect 菜单 "$MANAGER_BIN" vless_manager
+    for p in "$MANAGER_BIN".tmp.????????; do inspect 菜单 "$p" vless_manager optional; done
+    for p in "$XRAY_CONFIG".{guard,backup}.??????; do inspect 临时配置 "$p" vless_config optional; done
+    for p in "$XRAY_QR".????????; do inspect 临时文件 "$p" qr_file optional; done
+    inspect 菜单 /usr/local/bin/vless-reality vless_manager optional
+    inspect 配置 "$XRAY_CONFIG" vless_config
+    inspect 节点 "$XRAY_INFO" vless_info
+    inspect 二维码 "$XRAY_QR" qr_file
+    inspect 程序 "$XRAY_BIN" xray_binary
+    for u in "$unit_path" /etc/systemd/system/xray@.service; do
+      inspect 服务 "$u" xray_unit
+      check_dir "$u.d"
+      for p in "$u.d"/*.conf; do
+        exists "$p" || continue
+        if [[ ${p##*/} == 10-donot_touch_single_conf.conf ]]; then inspect 服务 "$p" xray_unit
+        else keep_path "$p" '自定义服务设置' conflict; fi
+      done
+    done
+    for p in "$confdir"/*.json /etc/systemd/system/*target.wants/xray@*.service; do
+      if exists "$p" && [[ $p != "$XRAY_CONFIG" ]]; then keep_path "$p" '其他 Xray 配置或实例' conflict; fi
+    done
+    for p in "$XRAY_LOG_DIR/access.log" "$XRAY_LOG_DIR/error.log"; do
+      if [[ -f $XRAY_CONFIG || -f $unit_path ]]; then inspect 日志 "$p"
+      elif exists "$p"; then keep_path "$p" '未确认日志归属'; fi
+    done
+    for p in /usr/local/share/xray/{geoip,geosite}.dat; do
+      if exists "$p"; then keep_path "$p" '可能共享的地理数据库'; fi
+    done
+    if systemctl list-units --no-legend --plain --state=active 'xray@*.service' 2>/dev/null | grep -E 'xray@.+[.]service' >/dev/null; then
+      keep_path 'xray@*.service' '有其他 Xray 实例正在运行' conflict
+    fi
+    for root in /tmp /var/tmp /root /var/cache/xray; do
+      inspect_cache "$root"/{Xray,xray}-linux-*.zip "$root"/Xray.zip
+    done
+  }
+  scan
+  if [[ -n $service_name ]]; then
+    local loaded
+    loaded=$(systemctl show -p FragmentPath --value "$service_name" 2>/dev/null || :)
+    if [[ -n $loaded && ( $loaded != "$unit_path" || ! -f $unit_path ) ]]; then
+      keep_path "$loaded" '其他位置管理的服务' conflict
+    fi
+  fi
+  if (( !seen )); then
+    if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
+    return 0
+  fi
+  if [[ $request == uninstall ]]; then
+    choice=5
+  else
+    printf '%s\n' '======== 检测到历史安装 ========
+[ 1]  保留配置，更新管理菜单
+[ 2]  仅删除旧菜单并退出
+[ 3]  保留配置，重新安装服务
+[ 4]  全部删除并重新安装
+[ 5]  全部删除并退出
+[ 0]  退出'
+    read -rp '请选择 [0] > ' choice || choice=0
+  fi
+  plan=done
+  case ${choice:-0} in
+    0) echo '未修改任何文件。'; return 0 ;;
+    1) (( !menu_busy )) || die '命令路径被占用，未覆盖。'; plan=refresh; return 0 ;;
+    2)
+      local count=0
+      for i in "${!labels[@]}"; do
+        if [[ ${labels[i]} == 菜单 ]]; then ((++count)); fi
+      done
+      if (( !count )); then echo '没有可确认归属的旧菜单。'; return 0; fi
+      read -rp '只删除上面标为「菜单」的文件，保留服务和配置。输入 MENU 确认 > ' answer || answer=''
+      [[ $answer == MENU ]] || { echo '已取消。'; return 0; } ;;
+    3|4|5)
+      (( !blocked )) || die '存在未确认的服务、配置或路径冲突。未操作，请核对上面的保留项。'
+      if [[ $choice == 3 ]]; then plan=preserve; return 0; fi
+      echo '将停止服务，删除已识别的配置、密钥、程序、菜单和缓存。标为「保留」的文件不会删除。'
+      if [[ $choice == 4 ]]; then echo '删除后全新安装。安装失败也无法恢复已删除的配置。'; fi
+      read -rp '此操作不可撤销，输入 DELETE 确认 > ' answer || answer=''
+      [[ $answer == DELETE ]] || { echo '已取消。'; return 0; } ;;
+    *) die '无效选项，未修改。' ;;
+  esac
+  # 只处理确认前展示的清单，禁止递归删除配置目录。
+  for i in "${!paths[@]}"; do
+    path=${paths[i]}
+    stamp=$(stat -c '%d:%i:%f' -- "$path") || die '文件已变化，请重新检查。'
+    [[ $stamp == "${stamps[i]}" && $(readlink -m -- "${path%/*}") == "${path%/*}" ]] ||
+      die "路径已变化，已停止：$path"
+  done
+  if [[ $choice != 2 && -n $unit_path && -f $unit_path ]]; then
+    systemctl disable --now "$service_name"
+  fi
+  for i in "${!paths[@]}"; do
+    if [[ $choice != 2 || ${labels[i]} == 菜单 ]]; then rm -f -- "${paths[i]}"; fi
+  done
+  if [[ $choice == 2 ]]; then echo '旧菜单已删除，服务和配置已保留。'; return 0; fi
+  for path in "${dirs[@]}"; do
+    if [[ -d $path ]]; then rmdir -- "$path" 2>/dev/null || printf '保留非空目录 %q\n' "$path"; fi
+  done
+  systemctl daemon-reload
+  echo '已清理确认的项目。'
+  if [[ $choice == 4 ]]; then plan=fresh; fi
 }
 
 install_xray() {
@@ -88,7 +255,7 @@ install_xray() {
         die "下载 Xray 安装脚本失败。"
     fi
 
-    if ! bash "$script_path" install >"$log_path" 2>&1; then
+    if ! bash "$script_path" install "$@" >"$log_path" 2>&1; then
         warn "Xray 安装失败，最近日志："
         tail -n 60 "$log_path" || true
         rm -f "$script_path" "$log_path"
@@ -382,6 +549,9 @@ EOF
 # 从内存生成完整管理命令，管道安装与本地安装共用同一份实现。
 install_manager_command() (
     local staged
+    if [[ -e $MANAGER_BIN || -L $MANAGER_BIN ]]; then
+        [[ -f $MANAGER_BIN && ! -L $MANAGER_BIN ]] && vless_manager "$MANAGER_BIN" || die '管理命令路径被其他文件占用。'
+    fi
     staged=$(mktemp "$MANAGER_BIN.tmp.XXXXXXXX")
     trap 'rm -f "$staged"' EXIT
     {
@@ -993,6 +1163,7 @@ manager_menu() {
 [10]  修改 DNS
 [11]  修复 REALITY 配置
 [12]  启用 SNI 黑洞防护
+[13]  卸载
 [ 0]  退出'
         read -rp '请选择 > ' choice || break
         case $choice in
@@ -1000,11 +1171,13 @@ manager_menu() {
             4) command_name=start ;; 5) command_name=stop ;; 6) command_name=restart ;;
             7) command_name=logs ;; 8) command_name=sni ;; 9) command_name=port ;;
             10) command_name=dns ;; 11) command_name=repair ;; 12) command_name=blackhole ;;
+            13) command_name=uninstall ;;
             0) break ;; *) warn "无效选项"; continue ;;
         esac
         set +e
         (set -e; dispatch "$command_name")
         set -e
+        if [[ $command_name == uninstall && ! -e $MANAGER_BIN ]]; then break; fi
     done
 }
 
@@ -1025,7 +1198,8 @@ usage() {
   vless repair         转换 Reality target 字段为兼容字段 dest
   vless blackhole      启用 SNI 黑洞防护（保留客户端链接）
   vless update-manager 更新 vless 管理命令，不重装节点
-  vless install        重新安装
+  vless install        检查旧安装或重新安装
+  vless uninstall      检查并卸载
 
 说明:
   安装完成后直接输入 vless 打开菜单。
@@ -1037,7 +1211,22 @@ main() {
     banner
     require_root
     check_os
-    remove_old_config
+    local plan
+    history_flow
+    case $plan in
+        done) return 0 ;;
+        refresh) dispatch update-manager; return ;;
+        preserve)
+            [[ -s $XRAY_CONFIG ]] || die '没有可保留的 Xray 配置。'
+            install_dependencies
+            install_xray --force
+            test_xray_config "$XRAY_CONFIG" || die '现有配置校验失败，已保留原文件。'
+            systemctl daemon-reload
+            systemctl restart xray
+            install_manager_command
+            ok '已重装 Xray，保留原有节点配置。'
+            return ;;
+    esac
     install_dependencies
     install_xray
     ask_settings
@@ -1062,6 +1251,7 @@ dispatch() {
             fi
             ;;
         install) main ;;
+        uninstall) require_root; history_flow uninstall ;;
         menu) manager_menu ;;
         start|stop) require_root; systemctl "$command_name" xray ;;
         logs) journalctl -u xray -n 80 --no-pager ;;

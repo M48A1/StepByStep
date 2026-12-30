@@ -277,6 +277,7 @@ PY
  done <<<"$links"
 }
 action(){
+ if [[ $1 == uninstall ]];then history_flow uninstall;return;fi
  tmp=$(mktemp -d "$dir/.work.XXXXXXXX")
  trap 'rm -rf -- "$tmp"' EXIT
  m=$(meta);fw=no
@@ -340,66 +341,194 @@ action(){
  dns_policy
  if [[ $cfg != "$(cat "$tmp/old")" ]];then apply;fi
  resolver;;
- uninstall) ask '卸载 Mita 和菜单，删除 menu.json、node.txt，保留防火墙规则。输入 DELETE 确认'
- [[ $ans == DELETE ]] || exit 0
- if has mita;then dpkg --purge mita;fi
- if [[ $(readlink /usr/local/bin/mieru || :) == "$bin" ]];then rm /usr/local/bin/mieru;fi
- if grep -qxF '# managed by mieru-menu' /etc/systemd/system/mita.service.d/80-mieru-menu.conf 2>/dev/null;then
- rm -f /etc/systemd/system/mita.service.d/80-mieru-menu.conf /etc/mieru-menu-resolv.conf
- systemctl daemon-reload
- fi
- rm -f "$dir/menu.json" "$dir/node.txt" "$bin";;
  *) echo 无效选项;;
  esac
 }
-startup_cleanup(){
- local p status reload=no drop=/etc/systemd/system/mita.service.d/80-mieru-menu.conf
- local -a menus=() data=()
- status=$(dpkg-query -W -f='${db:Status-Status}' mita 2>/dev/null || :)
- for p in "$bin" "$bin.old" "$dir"/mieru-menu.old.*;do
-   if [[ -f $p || -L $p ]];then menus+=("$p");fi
- done
- if [[ $(readlink /usr/local/bin/mieru || :) == "$bin" ]];then menus+=(/usr/local/bin/mieru);fi
- for p in "$dir/menu.json" "$dir/node.txt";do
-   if [[ -f $p || -L $p ]];then data+=("$p");fi
- done
- if grep -qxF '# managed by mieru-menu' "$drop" 2>/dev/null;then
-   reload=yes;data+=("$drop" /etc/mieru-menu-resolv.conf)
- fi
- if [[ $status == not-installed ]];then status=;fi
- if [[ -z $status ]] && ! has mita && (( ! ${#menus[@]} && ! ${#data[@]} ));then return 0;fi
- echo '检测到已有 Mieru 相关内容，请核对路径（同名文件可能属于其他程序）'
- if [[ -n $status ]];then echo "系统软件包 mita：$status"
- elif has mita;then echo "非软件包安装的 mita（保留）：$(command -v mita)";fi
- for p in "${menus[@]}";do printf '菜单或同名文件  %q\n' "$p";done
- for p in "${data[@]}";do printf '配置  %q\n' "$p";done
- printf '%s\n' '---- 是否删除后继续安装？ ----
-[0]  保留配置并按原流程升级
-[1]  仅删除列出的菜单和旧副本
-[2]  删除菜单、mita 软件包和配置
-[3]  退出'
- ask '请选择' 0
- case $ans in
- 0) return 0;;
- 1) (( ${#menus[@]} )) || die 没有可删除的旧菜单
-    ask '保留服务和节点配置，删除上面列出的菜单及旧副本。输入 MENU 确认'
-    [[ $ans == MENU ]] || exit 0;;
- 2) ask '卸载 mita 软件包会中断服务，删除上述菜单、配置及保存的密码，保留防火墙规则。输入 DELETE 确认'
-    [[ $ans == DELETE ]] || exit 0
-    if [[ -n $status ]];then dpkg --purge mita;fi
-    for p in "${data[@]}";do rm -f -- "$p";done
-    if [[  $reload == yes ]] && has systemctl;then systemctl daemon-reload;fi;;
- 3) exit 0;;
- *) die 无效选项;;
- esac
- for p in "${menus[@]}";do rm -f -- "$p";done
+# 四个安装入口使用同一交互流程，内嵌以便单文件运行。
+history_flow() {
+  local request=${1:-install} choice answer path i stamp
+  local blocked=0 menu_busy=0 seen=0 package='' manager_path=''
+  local -a paths=() labels=() stamps=() dirs=()
+  plan=fresh
+  exists() { [[ -e $1 || -L $1 ]]; }
+  regular() {
+    [[ -f $1 && ! -L $1 && $(readlink -m -- "$1") == "$1" ]]
+  }
+  keep_path() {
+    printf '  [保留] %q  %s\n' "$1" "$2"
+    seen=1
+    if [[ ${3:-} == conflict ]]; then blocked=1; fi
+    if [[ $1 == "$manager_path" ]]; then menu_busy=1; fi
+  }
+  remember() {
+    local id
+    id=$(stat -c '%d:%i:%f' -- "$2") || die '文件已发生变化，请重试。'
+    paths+=("$2"); labels+=("$1"); stamps+=("$id")
+    printf '  [%s] %q\n' "$1" "$2"
+    seen=1
+  }
+  # 第三个参数是仅检查文件内容的函数，不执行待识别的旧程序。
+  inspect() {
+    local kind=$1 file=$2 check=${3:-:}
+    exists "$file" || return 0
+    if regular "$file" && "$check" "$file"; then
+      remember "$kind" "$file"
+    else
+      keep_path "$file" '来源不明或路径异常' "${4:-conflict}"
+    fi
+  }
+  check_dir() {
+    local d=$1
+    if exists "$d" && [[ ! -d $d || -L $d || $(readlink -m -- "$d") != "$d" ]]; then
+      keep_path "$d" '目录异常' conflict
+    elif [[ -d $d ]]; then
+      dirs+=("$d")
+    fi
+  }
+  inspect_cache() {
+    local file
+    for file in "$@"; do
+      exists "$file" || continue
+      if regular "$file" && [[ -O $file ]] && cache_matches "$file"; then
+        remember 安装包或缓存 "$file"
+      else
+        keep_path "$file" '未确认归属'
+      fi
+    done
+  }
+  scan() {
+    local p root
+    manager_path=$bin
+    local alias_path=/usr/local/bin/mieru drop=/etc/systemd/system/mita.service.d/80-mieru-menu.conf
+    local state installed
+    mita_menu() {
+      grep -Eq '^# Mita (menu bash|interactive manager) v1[[:space:]]*$' "$1" ||
+        { grep -Iq 'mieru-menu' "$1" && grep -Iq 'mita describe config' "$1"; }
+    }
+    mita_meta() { grep -Eq '"(keys|node|host)"[[:space:]]*:' "$1"; }
+    mita_node() { grep -q '节点名称：' "$1"; }
+    mita_drop() { grep -Fxq '# managed by mieru-menu' "$1"; }
+    cache_matches() { [[ $(dpkg-deb -f "$1" Package 2>/dev/null) == mita ]]; }
+    check_dir "$dir"
+    check_dir /etc/systemd/system/mita.service.d
+    check_dir /etc/mita
+    if regular "$bin" && [[ ! -s $bin && -L $alias_path && $(readlink "$alias_path") == "$bin" ]]; then
+      remember 菜单 "$bin"
+    else
+      inspect 菜单 "$bin" mita_menu
+    fi
+    for p in "$bin".tmp.????????; do inspect 菜单 "$p" mita_menu optional; done
+    if [[ -L $alias_path && $(readlink "$alias_path") == "$bin" ]]; then
+      remember 菜单 "$alias_path"
+    elif exists "$alias_path"; then keep_path "$alias_path" '独立命令，保留'; fi
+    for p in "$bin.old" "$dir"/mieru-menu.old.*; do inspect 菜单 "$p" mita_menu optional; done
+    inspect 配置 "$dir/menu.json" mita_meta
+    inspect 配置 "$dir/node.txt" mita_node
+    inspect 服务 "$drop" mita_drop
+    if regular "$drop" && mita_drop "$drop"; then inspect DNS /etc/mieru-menu-resolv.conf
+    elif exists /etc/mieru-menu-resolv.conf; then keep_path /etc/mieru-menu-resolv.conf '缺少管理标记'; fi
+    state=$(dpkg-query -W -f='${db:Status-Status}' mita 2>/dev/null || :)
+    if [[ -n $state && $state != not-installed ]]; then
+      package=mita
+      seen=1
+      printf '  [软件包] mita (%s)，完整删除时由 dpkg 清除\n' "$state"
+      dpkg-query -L mita 2>/dev/null | grep -E '/(mita|mita.service)$' | sed 's/^/  [软件包路径] /' || :
+    fi
+    installed=$(type -P mita || :)
+    local -a candidates=(/usr/bin/mita /usr/local/bin/mita /etc/systemd/system/mita.service /usr/lib/systemd/system/mita.service)
+    if [[ -n $installed && $installed != /usr/bin/mita && $installed != /usr/local/bin/mita ]]; then candidates+=("$installed"); fi
+    for p in "${candidates[@]}"; do
+      [[ -n $p ]] && exists "$p" || continue
+      if [[ $package == mita ]]; then
+        if dpkg-query -S "$p" 2>/dev/null | grep '^mita:' >/dev/null; then continue; fi
+        if [[ $p == /usr/lib/* ]] && dpkg-query -S "${p#/usr}" 2>/dev/null | grep '^mita:' >/dev/null; then continue; fi
+      fi
+      keep_path "$p" '非软件包管理，避免覆盖' conflict
+    done
+    for p in /etc/systemd/system/mita.service.d/*.conf; do
+      if exists "$p" && [[ $p != "$drop" ]]; then keep_path "$p" '自定义 Mita 设置' conflict; fi
+    done
+    inspect 配置 /etc/mita/server.conf.pb
+    if [[ $package == mita ]]; then
+      for p in /etc/mita/* /etc/mita/.[!.]* /etc/mita/..?*; do
+        if exists "$p" && [[ $p != /etc/mita/server.conf.pb ]]; then
+          keep_path "$p" '软件包目录存在其他内容，避免误删' conflict
+        fi
+      done
+    fi
+    for root in /tmp /var/tmp /root "$dir" /var/cache/apt/archives; do
+      inspect_cache "$root"/mita_*.deb "$root"/mita.deb
+    done
+    inspect_cache "$dir"/.work.*/mita.deb
+  }
+  scan
+  if (( !seen )); then
+    if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
+    return 0
+  fi
+  if [[ $request == uninstall ]]; then
+    choice=5
+  else
+    printf '%s\n' '======== 检测到历史安装 ========
+[ 1]  保留配置，更新管理菜单
+[ 2]  仅删除旧菜单并退出
+[ 3]  保留配置，重新安装服务
+[ 4]  全部删除并重新安装
+[ 5]  全部删除并退出
+[ 0]  退出'
+    read -rp '请选择 [0] > ' choice || choice=0
+  fi
+  plan=done
+  case ${choice:-0} in
+    0) echo '未修改任何文件。'; return 0 ;;
+    1) (( !menu_busy )) || die '命令路径被占用，未覆盖。'; plan=refresh; return 0 ;;
+    2)
+      local count=0
+      for i in "${!labels[@]}"; do
+        if [[ ${labels[i]} == 菜单 ]]; then ((++count)); fi
+      done
+      if (( !count )); then echo '没有可确认归属的旧菜单。'; return 0; fi
+      read -rp '只删除上面标为「菜单」的文件，保留服务和配置。输入 MENU 确认 > ' answer || answer=''
+      [[ $answer == MENU ]] || { echo '已取消。'; return 0; } ;;
+    3|4|5)
+      (( !blocked )) || die '存在未确认的服务、配置或路径冲突。未操作，请核对上面的保留项。'
+      if [[ $choice == 3 ]]; then plan=preserve; return 0; fi
+      echo '将停止服务，删除已识别的配置、密钥、程序、菜单和缓存。标为「保留」的文件不会删除。'
+      if [[ $choice == 4 ]]; then echo '删除后全新安装。安装失败也无法恢复已删除的配置。'; fi
+      read -rp '此操作不可撤销，输入 DELETE 确认 > ' answer || answer=''
+      [[ $answer == DELETE ]] || { echo '已取消。'; return 0; } ;;
+    *) die '无效选项，未修改。' ;;
+  esac
+  # 只处理确认前展示的清单，禁止递归删除配置目录。
+  for i in "${!paths[@]}"; do
+    path=${paths[i]}
+    stamp=$(stat -c '%d:%i:%f' -- "$path") || die '文件已变化，请重新检查。'
+    [[ $stamp == "${stamps[i]}" && $(readlink -m -- "${path%/*}") == "${path%/*}" ]] ||
+      die "路径已变化，已停止：$path"
+  done
+  if [[ $choice != 2 ]]; then
+    if [[ $package == mita ]]; then dpkg --purge mita; fi
+  fi
+  for i in "${!paths[@]}"; do
+    if [[ $choice != 2 || ${labels[i]} == 菜单 ]]; then rm -f -- "${paths[i]}"; fi
+  done
+  if [[ $choice == 2 ]]; then echo '旧菜单已删除，服务和配置已保留。'; return 0; fi
+  for path in "${dirs[@]}"; do
+    if [[ -d $path ]]; then rmdir -- "$path" 2>/dev/null || printf '保留非空目录 %q\n' "$path"; fi
+  done
+  systemctl daemon-reload
+  echo '已清理确认的项目。'
+  if [[ $choice == 4 ]]; then plan=fresh; fi
 }
+
 install_menu(){
  local backup
  if [[ -L $bin || ( -e $bin && ! -f $bin ) ]];then
    die "$bin 是链接或特殊文件，未覆盖。请运行 ls -ld $bin 查看。"
  fi
- if [[ -f $bin ]] && ! grep -Eq '^# Mita (menu bash|interactive manager) v1[[:space:]]*$' "$bin";then
+ if [[ -f $bin && ! -s $bin && -L /usr/local/bin/mieru && $(readlink /usr/local/bin/mieru) == "$bin" ]];then
+   echo '检测到旧版空菜单，将修复。'
+ elif [[ -f $bin ]] && ! grep -Eq '^# Mita (menu bash|interactive manager) v1[[:space:]]*$' "$bin";then
    echo "发现未识别版本的常驻命令：$bin"
    if ! grep -IqE 'mieru-menu|/root/mieru|Mieru 管理' "$bin" || ! grep -Iqi 'mita' "$bin";then
      echo "无法确认 $bin 的来源。确认是旧菜单后可选择保留副本并升级。"
@@ -423,6 +552,14 @@ install_menu(){
 }
 main(){
  (( EUID == 0 )) || die 请使用root运行
+ local plan=normal
+ if [[ ${1:-} == uninstall ]];then history_flow uninstall;return;fi
+ if [[ ${1:-} == install || ( $# == 0 && ! $0 -ef $bin ) ]];then
+   history_flow
+   if [[ $plan == done ]];then return 0;fi
+   if [[ $plan == preserve && ! -s /etc/mita/server.conf.pb ]] && ! has mita;then die 没有可保留的Mita配置;fi
+ fi
+ [[ ! -L $dir ]] || die 菜单目录不能是符号链接
  install -d -m700 "$dir"
  for tool in jq curl openssl python3 ss;do
  if ! has "$tool";then (umask 022; apt-get update;apt-get install -y jq curl openssl iproute2 python3 ca-certificates qrencode);break;fi
@@ -431,20 +568,28 @@ main(){
  if ! has qrencode && [[ ! $0 -ef $bin ]];then
    (umask 022; apt-get update && apt-get install -y qrencode) || echo '请安装 qrencode，当前仅输出链接'
  fi
- if [[ ! $0 -ef $bin ]];then
- if [[ $# == 0 ]];then startup_cleanup;fi
+ if [[ ! $0 -ef $bin || $plan != normal ]];then
  install_menu
  if ! has mieru && [[ ! -e /usr/local/bin/mieru && ! -L /usr/local/bin/mieru ]];then ln -s "$bin" /usr/local/bin/mieru;fi
  if [[ /usr/local/bin/mieru -ef $bin ]];then echo '管理命令：mieru'
  else echo 'mieru 已被占用，请使用 mieru-menu';fi
- if [[ ${1:-} == update-manager ]];then return 0;fi
+ if [[ ${1:-} == update-manager || $plan == refresh ]];then return 0;fi
+ if [[ $plan == preserve ]];then
+   (tmp=$(mktemp -d "$dir/.work.XXXXXXXX");trap 'rm -rf -- "$tmp"' EXIT
+    local was=no
+    if has mita && running;then was=yes;fi
+    package
+    if [[ $was == yes ]] && ! running;then mita start;fi)
+   echo '服务端已重装，原配置和用户已保留。'
+   return 0
+ fi
  if has mita;then echo 检测到已有服务，保留配置;else first=yes;fi
  fi
  case ${1:-} in
    ip|dns|show|qr|status|start|stop|restart|logs) action "$1";return;;
    info) action show;return;;
    update-manager) return 0;;
-   ''|menu) ;;
+   ''|menu|install) ;;
    *) die "未知命令：$1";;
  esac
  while :;do

@@ -23,7 +23,7 @@ snell_main() {
 
   usage() {
     cat <<'HELP'
-安装：以 root 运行 bash snell.sh。发现旧文件时可选择保留，或删除后全新安装。
+安装：以 root 运行 bash snell.sh。检测历史安装后可更新菜单、保留配置重装或确认清理。
 节点名称：安装时输入，回车默认 SIN。也可通过 SNELL_NAME 指定。
 snell                 打开管理菜单
 snell menu            打开管理菜单
@@ -80,74 +80,175 @@ HELP
     esac
   }
 
-  # 仅检查安装位置，不递归搜索或清空包含 snell 字样的目录。
-  prompt_cleanup() {
-    local path answer state
-    local tfo=/etc/sysctl.d/99-snell-tfo.conf
-    local -a found=()
-    [[ ! -L $dir && ( ! -e $dir || -d $dir ) ]] || die "配置目录异常，已保留 $dir"
-    for path in "$manager" "$unit" "$bin" "$conf" "$meta" "$legacy_client" "$name_file" \
-                "$dir/config.conf" "$dir/ver.txt" "$tfo"; do
-      [[ -e $path || -L $path ]] || continue
-      [[ -f $path && ! -L $path ]] || die "路径不是普通文件，已保留 $path"
-      case $path in
-        "$manager") known_manager cleanup || die "无法确认 $manager 属于 Snell，已取消清理。" ;;
-        "$unit")
-          grep -Fxq "$marker" "$unit" ||
-            grep -Fxq "ExecStart=$bin -c %d/snell.conf" "$unit" ||
-            grep -Fxq "ExecStart=$bin -c $dir/config.conf" "$unit" ||
-            die "无法确认服务来源，已保留 $unit" ;;
-        "$bin")
-          [[ -f $unit ]] || known_server_binary || die "未识别到 Snell 服务端程序，已保留 $bin" ;;
-        "$meta"|"$dir/ver.txt")
-          grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.-]*$' "$path" || die "未识别到版本信息，已保留 $path" ;;
-        "$legacy_client")
-          [[ -n $(value host "$path") ]] || die "未识别到客户端配置，已保留 $path" ;;
-        "$conf"|"$dir/config.conf")
-          grep -Fxq '[snell-server]' "$path" || die "未识别到 Snell 配置，已保留 $path" ;;
-        "$tfo")
-          grep -Fxq '# Created by snell.sh' "$path" || die "无法确认系统设置来源，已保留 $path" ;;
-      esac
-      found+=("$path")
-    done
-    if [[ -d $dir ]]; then
-      for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-        [[ -e $path || -L $path ]] || continue
-        case $path in
-          "$conf"|"$meta"|"$legacy_client"|"$name_file"|"$dir/config.conf"|"$dir/ver.txt") ;;
-          *) die "发现其他配置文件 $path，已取消清理，请先检查。" ;;
-        esac
-      done
-      found+=("$dir")
-    fi
-    (( ${#found[@]} )) || return 0
-    printf '\n检测到以下 Snell 文件或目录：\n' >&2
-    printf '  %s\n' "${found[@]}" >&2
-    echo '删除会停止现有服务并清除上列文件（含配置和密钥），无法撤销。' >&2
-    read -rp '是否删除并全新安装 Snell？[y/N] ' answer || { action=quit; return; }
-    case $answer in
-      y|Y|yes|YES) ;;
-      *)
-        echo '已保留现有文件。'
-        if managed; then action=menu; else action=quit; fi
-        return ;;
-    esac
-
-    [[ ! -e ${unit}.d && ! -L ${unit}.d ]] || die "检测到自定义服务配置 ${unit}.d，已取消清理。"
-    if [[ -f $unit ]]; then
-      systemctl disable --now "$service"
-    else
-      state=$(systemctl show -p LoadState --value "$service")
-      [[ $state == not-found ]] || die '发现由其他位置管理的 Snell 服务，已取消清理。'
-    fi
-    for path in "${found[@]}"; do
-      if [[ $path == "$dir" ]]; then rmdir -- "$dir"; else rm -f -- "$path"; fi
-    done
-    systemctl daemon-reload
-    legacy=0
-    action=install
-    echo '旧文件已删除，开始全新安装。'
+# 四个安装入口使用同一交互流程，内嵌以便单文件运行。
+history_flow() {
+  local request=${1:-install} choice answer path i stamp
+  local blocked=0 menu_busy=0 seen=0 service_name='' unit_path='' manager_path=''
+  local -a paths=() labels=() stamps=() dirs=()
+  plan=fresh
+  exists() { [[ -e $1 || -L $1 ]]; }
+  regular() {
+    [[ -f $1 && ! -L $1 && $(readlink -m -- "$1") == "$1" ]]
   }
+  keep_path() {
+    printf '  [保留] %q  %s\n' "$1" "$2"
+    seen=1
+    if [[ ${3:-} == conflict ]]; then blocked=1; fi
+    if [[ $1 == "$manager_path" ]]; then menu_busy=1; fi
+  }
+  remember() {
+    local id
+    id=$(stat -c '%d:%i:%f' -- "$2") || die '文件已发生变化，请重试。'
+    paths+=("$2"); labels+=("$1"); stamps+=("$id")
+    printf '  [%s] %q\n' "$1" "$2"
+    seen=1
+  }
+  # 第三个参数是仅检查文件内容的函数，不执行待识别的旧程序。
+  inspect() {
+    local kind=$1 file=$2 check=${3:-:}
+    exists "$file" || return 0
+    if regular "$file" && "$check" "$file"; then
+      remember "$kind" "$file"
+    else
+      keep_path "$file" '来源不明或路径异常' "${4:-conflict}"
+    fi
+  }
+  check_dir() {
+    local d=$1
+    if exists "$d" && [[ ! -d $d || -L $d || $(readlink -m -- "$d") != "$d" ]]; then
+      keep_path "$d" '目录异常' conflict
+    elif [[ -d $d ]]; then
+      dirs+=("$d")
+    fi
+  }
+  inspect_cache() {
+    local file
+    for file in "$@"; do
+      exists "$file" || continue
+      if regular "$file" && [[ -O $file ]] && cache_matches "$file"; then
+        remember 安装包或缓存 "$file"
+      else
+        keep_path "$file" '未确认归属'
+      fi
+    done
+  }
+  scan() {
+    local p root
+    manager_path=$manager
+    service_name=$service
+    unit_path=$unit
+    snell_menu() { known_manager cleanup; }
+    snell_staged() { grep -Fxq "$marker" "$1"; }
+    snell_unit() {
+      grep -Fxq "$marker" "$1" || grep -Fxq "ExecStart=$bin -c %d/snell.conf" "$1" ||
+        grep -Fxq "ExecStart=$bin -c $dir/config.conf" "$1"
+    }
+    snell_binary() { known_server_binary || { regular "$unit" && snell_unit "$unit" && grep -aiq snell "$1"; }; }
+    snell_config() { grep -Fxq '[snell-server]' "$1"; }
+    snell_version() { grep -Eq '^v?[56]\.[0-9]+\.[0-9]+[-.a-zA-Z0-9]*$' "$1"; }
+    snell_client() { [[ -n $(value host "$1") ]]; }
+    snell_sysctl() { grep -Fxq '# Created by snell.sh' "$1"; }
+    cache_matches() {
+      case ${1##*/} in
+        snell_version_cache) snell_version "$1" ;;
+        snell_last_check) grep -Eq '^[0-9]{9,12}$' "$1" ;;
+        *) unzip -Z1 "$1" 2>/dev/null | grep -Ex '(\./)?snell-server' >/dev/null ;;
+      esac
+    }
+    check_dir "$dir"
+    inspect 菜单 "$manager" snell_menu
+    for p in "$manager".???????? "$manager".tmp.??????; do inspect 菜单 "$p" snell_staged optional; done
+    for p in "$unit".tmp.??????; do inspect 临时服务 "$p" snell_unit optional; done
+    inspect 服务 "$unit" snell_unit
+    inspect 程序 "$bin" snell_binary
+    inspect 配置 "$conf" snell_config
+    inspect 配置 "$dir/config.conf" snell_config
+    inspect 配置 "$legacy_client" snell_client
+    inspect 节点 "$name_file"
+    inspect 版本 "$meta" snell_version
+    inspect 版本 "$dir/ver.txt" snell_version
+    for p in /etc/sysctl.d/99-snell{,-tfo}.conf; do inspect 系统设置 "$p" snell_sysctl optional; done
+    if exists "$unit.d"; then keep_path "$unit.d" '自定义服务设置' conflict; fi
+    for root in /tmp /var/tmp /root /var/cache/snell; do
+      inspect_cache "$root"/snell-server*.zip "$root"/snell*.zip.tmp "$root"/snell.zip
+    done
+    inspect_cache /tmp/tmp.??????????/server.zip /var/tmp/tmp.??????????/server.zip
+    inspect_cache /tmp/snell_version_cache /tmp/snell_last_check
+    p=/run/lock/snell-installer.lock
+    if exists "$p"; then
+      if regular "$p" && [[ -O $p && ! -s $p ]] && exec 8<"$p" && flock -n 8; then
+        remember 旧锁文件 "$p"
+      else
+        keep_path "$p" '锁文件仍在使用或来源未知'
+      fi
+    fi
+  }
+  scan
+  if [[ -n $service_name ]]; then
+    local loaded
+    loaded=$(systemctl show -p FragmentPath --value "$service_name" 2>/dev/null || :)
+    if [[ -n $loaded && ( $loaded != "$unit_path" || ! -f $unit_path ) ]]; then
+      keep_path "$loaded" '其他位置管理的服务' conflict
+    fi
+  fi
+  if (( !seen )); then
+    if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
+    return 0
+  fi
+  if [[ $request == uninstall ]]; then
+    choice=5
+  else
+    printf '%s\n' '======== 检测到历史安装 ========
+[ 1]  保留配置，更新管理菜单
+[ 2]  仅删除旧菜单并退出
+[ 3]  保留配置，重新安装服务
+[ 4]  全部删除并重新安装
+[ 5]  全部删除并退出
+[ 0]  退出'
+    read -rp '请选择 [0] > ' choice || choice=0
+  fi
+  plan=done
+  case ${choice:-0} in
+    0) echo '未修改任何文件。'; return 0 ;;
+    1) (( !menu_busy )) || die '命令路径被占用，未覆盖。'; plan=refresh; return 0 ;;
+    2)
+      local count=0
+      for i in "${!labels[@]}"; do
+        if [[ ${labels[i]} == 菜单 ]]; then ((++count)); fi
+      done
+      if (( !count )); then echo '没有可确认归属的旧菜单。'; return 0; fi
+      read -rp '只删除上面标为「菜单」的文件，保留服务和配置。输入 MENU 确认 > ' answer || answer=''
+      [[ $answer == MENU ]] || { echo '已取消。'; return 0; } ;;
+    3|4|5)
+      (( !blocked )) || die '存在未确认的服务、配置或路径冲突。未操作，请核对上面的保留项。'
+      if [[ $choice == 3 ]]; then plan=preserve; return 0; fi
+      echo '将停止服务，删除已识别的配置、密钥、程序、菜单和缓存。标为「保留」的文件不会删除。'
+      if [[ $choice == 4 ]]; then echo '删除后全新安装。安装失败也无法恢复已删除的配置。'; fi
+      read -rp '此操作不可撤销，输入 DELETE 确认 > ' answer || answer=''
+      [[ $answer == DELETE ]] || { echo '已取消。'; return 0; } ;;
+    *) die '无效选项，未修改。' ;;
+  esac
+  # 只处理确认前展示的清单，禁止递归删除配置目录。
+  for i in "${!paths[@]}"; do
+    path=${paths[i]}
+    stamp=$(stat -c '%d:%i:%f' -- "$path") || die '文件已变化，请重新检查。'
+    [[ $stamp == "${stamps[i]}" && $(readlink -m -- "${path%/*}") == "${path%/*}" ]] ||
+      die "路径已变化，已停止：$path"
+  done
+  if [[ $choice != 2 && -n $unit_path && -f $unit_path ]]; then
+    systemctl disable --now "$service_name"
+  fi
+  for i in "${!paths[@]}"; do
+    if [[ $choice != 2 || ${labels[i]} == 菜单 ]]; then rm -f -- "${paths[i]}"; fi
+  done
+  if [[ $choice == 2 ]]; then echo '旧菜单已删除，服务和配置已保留。'; return 0; fi
+  for path in "${dirs[@]}"; do
+    if [[ -d $path ]]; then rmdir -- "$path" 2>/dev/null || printf '保留非空目录 %q\n' "$path"; fi
+  done
+  systemctl daemon-reload
+  echo '已清理确认的项目。'
+  if [[ $choice == 4 ]]; then plan=fresh; fi
+}
 
   check_paths() {
     local path
@@ -159,9 +260,13 @@ HELP
         die "$manager 已存在，未识别到完整的本仓库安装。请检查现有服务和配置，未覆盖任何文件。"
     fi
     if managed; then
-      [[ -f $conf && -f $bin ]] || die '现有安装不完整，请先检查配置和程序。'
+      [[ -f $conf && ( -f $bin || ${plan:-} == preserve ) ]] || die '现有安装不完整，请先检查配置和程序。'
     else
-      for path in "$bin" "$unit" "$dir" /etc/systemd/system/"$service".d; do
+      if [[ -e $dir ]]; then
+        [[ -d $dir && -O $dir && ! -L $dir && $(stat -c %a "$dir") =~ ^[75][50][50]$ ]] ||
+          die "配置目录权限异常，已保留 $dir"
+      fi
+      for path in "$bin" "$unit" "$conf" "$name_file" /etc/systemd/system/"$service".d; do
         [[ ! -e $path && ! -L $path ]] || die "发现已有安装或文件 ${path}，不会覆盖。"
       done
       [[ $(systemctl show -p LoadState --value "$service") == not-found ]] ||
@@ -473,7 +578,7 @@ except ValueError:
         psk=$(openssl rand -hex 16)
         [[ $psk =~ ^[0-9a-f]{32}$ ]] || die '随机密钥生成失败。'
       fi
-      mkdir -m 700 "$dir"
+      mkdir -p -m 700 "$dir"
       printf '%s\n' "$name" > "$name_file"
       write_config > "$conf"
     fi
@@ -615,15 +720,8 @@ except ValueError:
   }
 
   uninstall() {
-    local answer
-    check_paths
-    read -rp '将停止 Snell 并删除程序、配置和密钥。输入 DELETE 确认：' answer || die '已取消。'
-    [[ $answer == DELETE ]] || { echo '已取消。'; return; }
-    systemctl disable --now "$service"
-    rm -f -- "${files[@]}"
-    rmdir "$dir" 2>/dev/null || echo "已保留 $dir 中的其他文件。"
-    systemctl daemon-reload
-    echo 'Snell 已卸载。'
+    local plan
+    history_flow uninstall
   }
 
   local action=${1:-} choice
@@ -646,16 +744,21 @@ except ValueError:
   if legacy_install; then
     legacy=1
   fi
-  # 只在交互运行安装入口时提问，日常管理命令和流水线不会触发清理。
-  if [[ -t 0 && ( -z $action || $action == install ) ]]; then
-    prompt_cleanup
-    if [[ $action == quit ]]; then return 0; fi
+  local plan
+  if [[ -z $action || $action == install ]]; then
+    history_flow
+    case $plan in
+      done) return 0 ;;
+      refresh) update_manager; return ;;
+      preserve) managed && [[ -s $conf ]] || die '没有可保留的受管 Snell 配置。'; action=update ;;
+      fresh) legacy=0; action=install ;;
+    esac
   fi
   if (( legacy )); then files+=("$meta" "$legacy_client"); fi
-  if [[ -z $action ]]; then
-    if managed; then action=menu; else action=install; fi
-  fi
-  if [[ $action != install ]]; then managed || die '未找到由本脚本安装的 Snell 服务。'; fi
+  case $action in
+    install|uninstall|update-manager|menu) ;;
+    *) managed || die '未找到由本脚本安装的 Snell 服务。' ;;
+  esac
   run_action() {
     case $1 in
       install|update) install_server "$1" ;;
@@ -697,11 +800,11 @@ except ValueError:
       set -e
       exec 9>/run/snell-installer.lock
       flock -n 9 || die '另一个 Snell 操作正在进行。'
-      managed || die '未找到 Snell 服务。'
+      if [[ $action != uninstall ]]; then managed || die '未找到 Snell 服务。'; fi
       run_action "$action" --no-pager
     )
     set -e
-    [[ -f $unit ]] || break
+    [[ -f $manager ]] || break
   done
 }
 

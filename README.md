@@ -26,9 +26,26 @@ bash <(curl -qfsSL --proto '=https' https://raw.githubusercontent.com/M48A1/Step
 bash <(curl -qfsSL --proto '=https' https://raw.githubusercontent.com/M48A1/StepByStep/main/mieru.sh) update-manager
 ```
 
-## 首次安装
+## 历史安装检查和清理
 
-选择对应脚本运行。已有节点只想更新菜单时，请使用上面的 `update-manager`。确认重新安装 SS2022 会重置节点配置和访问规则，默认重新生成密码。
+运行下方对应的安装脚本即可检查服务器上的旧文件。没有发现历史安装时，脚本直接进入首次安装。检测到残留时，先列出路径和类型，再显示下列选项。日常打开管理菜单不会触发清理。
+
+| 选择 | 处理方式 |
+| --- | --- |
+| 1 | 更新常驻菜单，保留服务和配置。 |
+| 2 | 输入 `MENU` 后仅删除确认归属的菜单和快捷命令，随后退出。 |
+| 3 | 重新安装服务端，沿用原配置和凭据。服务可能短暂中断，缺少可用配置时会停止。 |
+| 4 | 输入 `DELETE` 后清理已识别的安装，再全新安装。即使新安装失败，已删除的密钥和配置也无法恢复。 |
+| 5 | 输入 `DELETE` 后清理已识别的安装并退出。 |
+| 0 或回车 | 退出，不执行清理或安装。 |
+
+已更新的管理菜单也提供卸载入口。直接运行 `vless uninstall`、`ss2022 uninstall`、`snell uninstall` 或 `mieru uninstall` 会展示清单并要求输入 `DELETE`，效果与选项 5 相同。
+
+脚本检查各服务的常用安装路径、systemd 服务、管理命令、配置、节点信息，以及 `/root`、`/tmp`、`/var/tmp` 和相关缓存目录中的特定安装包和临时文件。只删除识别出的项目，保留无关文件、共享依赖、防火墙规则和全局网络设置。Snell 可清理带脚本标记的专用 sysctl 文件。Mieru 通过 dpkg 清除已安装的 mita 软件包。存在自定义服务、共享 Xray 实例或可疑路径时，请先核对保留项。
+
+## 首次安装或检查旧安装
+
+选择对应脚本运行。只想更新菜单时，也可直接使用上面的 `update-manager`。
 
 ### VLESS REALITY
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Version: 1.4.6 | Date: 2026-12-30
+# Version: 1.4.7 | Date: 2026-12-30
 set -Eeuo pipefail
 
 # One-click Shadowsocks 2022 installer for Linux.
 # Project: https://github.com/shadowsocks/shadowsocks-rust
 
 readonly APP="ss2022"
-readonly SCRIPT_VERSION="1.4.6"
+readonly SCRIPT_VERSION="1.4.7"
 readonly CONF_DIR="/etc/shadowsocks-rust"
 readonly CONF_FILE="${CONF_DIR}/config.json"
 readonly SERVICE_FILE="/etc/systemd/system/${APP}.service"
@@ -152,6 +152,9 @@ encode_node_name() {
 }
 
 install_manager_command() (
+  if [[ -e $MANAGER || -L $MANAGER ]]; then
+    [[ -f $MANAGER && ! -L $MANAGER ]] && ss_manager "$MANAGER" || die '管理命令路径被其他文件占用。'
+  fi
   staged='' key=''
   staged="$(mktemp "${MANAGER}.XXXXXX")"
   trap 'rm -f "$staged"' EXIT
@@ -161,12 +164,12 @@ install_manager_command() (
       printf 'readonly %s=%q\n' "$key" "${!key}"
     done
     # 从内存里的函数生成完整管理命令，支持 bash <(curl ...) 和 curl | bash。
-    declare -f log die prepare_cn_acl update_cn_acl unblock_cn get_node_name encode_node_name install_manager_command prompt choose_node_name write_config menu usage inspect_config preflight_check show_config show_node uninstall_server detect_arch install_tools install_server dispatch validate_config atomic_install backup_changes finish_changes restart_and_check main
+    declare -f log die prepare_cn_acl update_cn_acl unblock_cn get_node_name encode_node_name install_manager_command prompt choose_node_name write_config menu usage inspect_config history_flow ss_manager show_config show_node uninstall_server detect_arch install_tools install_server dispatch validate_config atomic_install backup_changes finish_changes restart_and_check main
     printf '\nif [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then main "$@"; fi\n'
   } > "$staged"
   bash -n "$staged"
   chmod 0755 "$staged"
-  mv -f "$staged" "$MANAGER"
+  mv -fT "$staged" "$MANAGER"
   log "管理命令已更新：ss2022 v${SCRIPT_VERSION}"
 )
 
@@ -233,7 +236,7 @@ menu() {
     set +e
     (set -e; dispatch "$command_name")
     set -e
-    if [[ $command_name == uninstall && ! -e $MANAGER ]]; then break; fi
+    if [[ ! -e $MANAGER ]]; then break; fi
   done
 }
 
@@ -256,7 +259,7 @@ usage() {
   bash ss2022.sh update-manager  仅更新管理命令，不重装或重启服务
   ss2022 version         显示脚本版本
 
-重装需要确认，会重新生成配置。只更新菜单请使用 update-manager。
+选择保留配置重装可沿用密码和访问规则。只更新菜单请使用 update-manager。
 安装默认不屏蔽中国大陆来源 IP。
 旧版安装可执行 bash ss2022.sh unblock-cn 解除屏蔽，无需重装或更换密码。
 仅在需要屏蔽时执行 ss2022 block-cn；启用后网段需手动执行 ss2022 update-cn 更新。
@@ -281,13 +284,154 @@ inspect_config() {
   fi
 }
 
-preflight_check() {
-  local confirm
-  [[ ! -L $CONF_DIR && ! -L $MANAGER ]] || die '配置目录或命令为符号链接，已取消。'
-  if [[ -e "$CONF_DIR" || -e "$BIN" || -e "$SERVICE_FILE" ]]; then
-    prompt '重新安装会替换配置和密码，并重置访问规则。输入 REINSTALL 确认：' confirm
-    [[ $confirm == REINSTALL ]] || { log '已取消，旧配置未修改'; exit 0; }
+ss_manager() {
+  grep -Fq 'shadowsocks-rust' "$1" && grep -Fq 'install_manager_command' "$1" && grep -q 'ss2022' "$1"
+}
+
+# 四个安装入口使用同一交互流程，内嵌以便单文件运行。
+history_flow() {
+  local request=${1:-install} choice answer path i stamp
+  local blocked=0 menu_busy=0 seen=0 service_name='' unit_path='' manager_path=''
+  local -a paths=() labels=() stamps=() dirs=()
+  plan=fresh
+  exists() { [[ -e $1 || -L $1 ]]; }
+  regular() {
+    [[ -f $1 && ! -L $1 && $(readlink -m -- "$1") == "$1" ]]
+  }
+  keep_path() {
+    printf '  [保留] %q  %s\n' "$1" "$2"
+    seen=1
+    if [[ ${3:-} == conflict ]]; then blocked=1; fi
+    if [[ $1 == "$manager_path" ]]; then menu_busy=1; fi
+  }
+  remember() {
+    local id
+    id=$(stat -c '%d:%i:%f' -- "$2") || die '文件已发生变化，请重试。'
+    paths+=("$2"); labels+=("$1"); stamps+=("$id")
+    printf '  [%s] %q\n' "$1" "$2"
+    seen=1
+  }
+  # 第三个参数是仅检查文件内容的函数，不执行待识别的旧程序。
+  inspect() {
+    local kind=$1 file=$2 check=${3:-:}
+    exists "$file" || return 0
+    if regular "$file" && "$check" "$file"; then
+      remember "$kind" "$file"
+    else
+      keep_path "$file" '来源不明或路径异常' "${4:-conflict}"
+    fi
+  }
+  check_dir() {
+    local d=$1
+    if exists "$d" && [[ ! -d $d || -L $d || $(readlink -m -- "$d") != "$d" ]]; then
+      keep_path "$d" '目录异常' conflict
+    elif [[ -d $d ]]; then
+      dirs+=("$d")
+    fi
+  }
+  inspect_cache() {
+    local file
+    for file in "$@"; do
+      exists "$file" || continue
+      if regular "$file" && [[ -O $file ]] && cache_matches "$file"; then
+        remember 安装包或缓存 "$file"
+      else
+        keep_path "$file" '未确认归属'
+      fi
+    done
+  }
+  scan() {
+    local p root
+    manager_path=$MANAGER
+    service_name=$APP.service
+    unit_path=$SERVICE_FILE
+    ss_unit() { grep -Fxq "ExecStart=$BIN -c $CONF_FILE" "$1"; }
+    ss_config() { validate_config "$1" >/dev/null 2>&1; }
+    ss_binary() { grep -aiq 'shadowsocks' "$1"; }
+    ss_acl() { grep -Fxq '[black_list]' "$1"; }
+    cache_matches() { tar -tJf "$1" 2>/dev/null | grep -E '(^|/)ssserver$' >/dev/null; }
+    check_dir "$CONF_DIR"
+    inspect 菜单 "$MANAGER" ss_manager
+    for p in "$MANAGER".??????; do inspect 菜单 "$p" ss_manager optional; done
+    for p in "$CONF_FILE".??????; do inspect 临时配置 "$p" ss_config optional; done
+    for p in "$SERVICE_FILE".??????; do inspect 临时服务 "$p" ss_unit optional; done
+    for p in "$BIN".??????; do inspect 临时程序 "$p" ss_binary optional; done
+    inspect 服务 "$SERVICE_FILE" ss_unit
+    inspect 程序 "$BIN" ss_binary
+    inspect 配置 "$CONF_FILE" ss_config
+    inspect 访问规则 "$CONF_DIR/cn-block.acl" ss_acl
+    inspect 节点 "$CONF_DIR/node-name"
+    if exists "$SERVICE_FILE.d"; then keep_path "$SERVICE_FILE.d" '自定义服务设置' conflict; fi
+    for root in /tmp /var/tmp /root /var/cache/ss2022; do
+      if [[ $root == /tmp || $root == /var/tmp ]]; then inspect_cache "$root"/tmp.??????????/shadowsocks-v*.tar.xz; fi
+      inspect_cache "$root"/shadowsocks-v*.tar.xz "$root"/ss2022*.tar.xz
+    done
+  }
+  scan
+  if [[ -n $service_name ]]; then
+    local loaded
+    loaded=$(systemctl show -p FragmentPath --value "$service_name" 2>/dev/null || :)
+    if [[ -n $loaded && ( $loaded != "$unit_path" || ! -f $unit_path ) ]]; then
+      keep_path "$loaded" '其他位置管理的服务' conflict
+    fi
   fi
+  if (( !seen )); then
+    if [[ $request == uninstall ]]; then echo '未检测到可卸载的内容。'; plan=done; fi
+    return 0
+  fi
+  if [[ $request == uninstall ]]; then
+    choice=5
+  else
+    printf '%s\n' '======== 检测到历史安装 ========
+[ 1]  保留配置，更新管理菜单
+[ 2]  仅删除旧菜单并退出
+[ 3]  保留配置，重新安装服务
+[ 4]  全部删除并重新安装
+[ 5]  全部删除并退出
+[ 0]  退出'
+    read -rp '请选择 [0] > ' choice || choice=0
+  fi
+  plan=done
+  case ${choice:-0} in
+    0) echo '未修改任何文件。'; return 0 ;;
+    1) (( !menu_busy )) || die '命令路径被占用，未覆盖。'; plan=refresh; return 0 ;;
+    2)
+      local count=0
+      for i in "${!labels[@]}"; do
+        if [[ ${labels[i]} == 菜单 ]]; then ((++count)); fi
+      done
+      if (( !count )); then echo '没有可确认归属的旧菜单。'; return 0; fi
+      read -rp '只删除上面标为「菜单」的文件，保留服务和配置。输入 MENU 确认 > ' answer || answer=''
+      [[ $answer == MENU ]] || { echo '已取消。'; return 0; } ;;
+    3|4|5)
+      (( !blocked )) || die '存在未确认的服务、配置或路径冲突。未操作，请核对上面的保留项。'
+      if [[ $choice == 3 ]]; then plan=preserve; return 0; fi
+      echo '将停止服务，删除已识别的配置、密钥、程序、菜单和缓存。标为「保留」的文件不会删除。'
+      if [[ $choice == 4 ]]; then echo '删除后全新安装。安装失败也无法恢复已删除的配置。'; fi
+      read -rp '此操作不可撤销，输入 DELETE 确认 > ' answer || answer=''
+      [[ $answer == DELETE ]] || { echo '已取消。'; return 0; } ;;
+    *) die '无效选项，未修改。' ;;
+  esac
+  # 只处理确认前展示的清单，禁止递归删除配置目录。
+  for i in "${!paths[@]}"; do
+    path=${paths[i]}
+    stamp=$(stat -c '%d:%i:%f' -- "$path") || die '文件已变化，请重新检查。'
+    [[ $stamp == "${stamps[i]}" && $(readlink -m -- "${path%/*}") == "${path%/*}" ]] ||
+      die "路径已变化，已停止：$path"
+  done
+  if [[ $choice != 2 && -n $unit_path && -f $unit_path ]]; then
+    systemctl disable --now "$service_name"
+  fi
+  for i in "${!paths[@]}"; do
+    if [[ $choice != 2 || ${labels[i]} == 菜单 ]]; then rm -f -- "${paths[i]}"; fi
+  done
+  if [[ $choice == 2 ]]; then echo '旧菜单已删除，服务和配置已保留。'; return 0; fi
+  for path in "${dirs[@]}"; do
+    if [[ -d $path ]]; then rmdir -- "$path" 2>/dev/null || printf '保留非空目录 %q\n' "$path"; fi
+  done
+  systemctl daemon-reload
+  echo '已清理确认的项目。'
+  if [[ $choice == 4 ]]; then plan=fresh; fi
 }
 
 show_config() {
@@ -363,14 +507,8 @@ SS2022_NODE_PY
 }
 
 uninstall_server() {
-  local confirm
-  prompt '输入 DELETE 确认完整卸载：' confirm
-  [[ "$confirm" == DELETE ]] || { log '已取消'; return; }
-  systemctl disable --now ss2022.service 2>/dev/null || true
-  rm -f "$SERVICE_FILE" "$BIN" "$MANAGER"
-  rm -rf "$CONF_DIR"
-  systemctl daemon-reload
-  log '服务、程序和配置已删除'
+  local plan
+  history_flow uninstall
 }
 
 detect_arch() {
@@ -416,16 +554,24 @@ install_server() (
   local node_name target archive url found
   change_paths=()
   log "SS2022 安装脚本版本：v${SCRIPT_VERSION}"
-  log "即将安装 shadowsocks-rust：v${version}"
   [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'SS_VERSION 格式应为 1.25.0'
-  preflight_check
+  local plan
+  history_flow
+  case $plan in
+    done) return 0 ;;
+    refresh) dispatch update-manager; return ;;
+    preserve) [[ -s $CONF_FILE ]] || die '没有可保留的 SS2022 配置。'; validate_config "$CONF_FILE" ;;
+  esac
+  log "即将安装 shadowsocks-rust：v${version}"
   install_tools
-  [[ "$port" =~ ^[0-9]{1,5}$ ]] || die 'SS_PORT 必须是 1-65535 的端口'
-  port="$((10#$port))"
-  [[ "$port" -ge 1 && "$port" -le 65535 ]] || die 'SS_PORT 必须是 1-65535 的端口'
-  [[ "$method" == "$DEFAULT_METHOD" ]] || die "目前只允许使用 $DEFAULT_METHOD"
-  log '监听 IPv4：0.0.0.0'
-  choose_node_name
+  if [[ $plan == fresh ]]; then
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] || die 'SS_PORT 必须是 1-65535 的端口'
+    port="$((10#$port))"
+    [[ "$port" -ge 1 && "$port" -le 65535 ]] || die 'SS_PORT 必须是 1-65535 的端口'
+    [[ "$method" == "$DEFAULT_METHOD" ]] || die "目前只允许使用 $DEFAULT_METHOD"
+    log '监听 IPv4：0.0.0.0'
+    choose_node_name
+  fi
   target="$(detect_arch)"
   work="$(mktemp -d)"
   trap 'finish_changes "$?"' EXIT
@@ -440,9 +586,11 @@ install_server() (
   found="$(find "${work}/unpack" -type f -name ssserver -perm -u+x -print -quit)"
   [[ -n "$found" ]] || die '压缩包中找不到 ssserver'
   "$found" --version >/dev/null || die '下载的 ssserver 无法在当前系统运行'
-  write_config "${work}/input.json"
-  validate_config "${work}/input.json"
-  printf '%s\n' "$node_name" > "${work}/node-name"
+  if [[ $plan == fresh ]]; then
+    write_config "${work}/input.json"
+    validate_config "${work}/input.json"
+    printf '%s\n' "$node_name" > "${work}/node-name"
+  fi
   cat > "${work}/service" <<EOF
 [Unit]
 Description=Shadowsocks Rust SS2022 Server
@@ -464,13 +612,17 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-  backup_changes "$CONF_DIR" "$BIN" "$SERVICE_FILE" "$MANAGER"
+  local -a replace=("$BIN" "$SERVICE_FILE" "$MANAGER")
+  if [[ $plan == fresh ]]; then replace+=("$CONF_FILE" "$CONF_DIR/node-name"); fi
+  backup_changes "${replace[@]}"
   changed=1
   systemctl stop "${APP}.service" 2>/dev/null || true
   mkdir -p "$CONF_DIR"
   chmod 0700 "$CONF_DIR"
-  atomic_install "${work}/input.json" "$CONF_FILE" 0600
-  atomic_install "${work}/node-name" "${CONF_DIR}/node-name" 0600
+  if [[ $plan == fresh ]]; then
+    atomic_install "${work}/input.json" "$CONF_FILE" 0600
+    atomic_install "${work}/node-name" "${CONF_DIR}/node-name" 0600
+  fi
   atomic_install "$found" "$BIN" 0755
   atomic_install "${work}/service" "$SERVICE_FILE" 0644
   systemctl daemon-reload
@@ -479,7 +631,8 @@ EOF
   install_manager_command
   committed=1
   log "安装完成：脚本 v${SCRIPT_VERSION} / shadowsocks-rust v${version}"
-  log '未启用中国大陆来源 IP 屏蔽，允许大陆客户端连接'
+  if [[ $plan == preserve ]]; then log '保留原配置、密码和访问规则。'
+  else log '默认未启用大陆来源 IP 屏蔽。'; fi
   log '防火墙和云安全组需要放行实际 SS 端口的 TCP / UDP'
   log '以后直接输入 ss2022 打开管理菜单'
   # 节点导出失败不应撤销已经正常运行的服务。
@@ -580,7 +733,7 @@ finish_changes() {
     systemctl stop "${APP}.service" 2>/dev/null
     if [[ "$was_enabled" == 0 ]]; then systemctl disable "${APP}.service" 2>/dev/null; fi
     for ((i=0; i<${#change_paths[@]}; i++)); do
-      rm -rf "${change_paths[i]}" || restore_failed=1
+      rm -f -- "${change_paths[i]}" || restore_failed=1
       if [[ -e "${work}/backup/${i}" ]]; then
         cp -a "${work}/backup/${i}" "${change_paths[i]}" || restore_failed=1
       fi
