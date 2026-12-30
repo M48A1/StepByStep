@@ -144,7 +144,7 @@ manage_versions() {
     printf '\n======== Snell 版本管理 ========\n'
     printf '当前版本    %s\n最新稳定版  %s\n最近测试版  %s\n更新状态    %s\n' \
       "${current:-未安装或未知}" "${stable:-查询失败}" "${beta:-未找到或查询失败}" "$status"
-    echo '下载后优先核对官网 SHA-256，缺少摘要时使用内置值或提示确认。'
+    echo '优先核对官网 SHA-256。官网和脚本均无校验值时，显示警告并自动继续。'
     case $mode in
       check) [[ -n $stable ]] || return 1; return 0 ;;
       upgrade) selection=5 ;;
@@ -470,7 +470,7 @@ history_flow() {
   }
 
   verify_archive() {
-    local url=$1 pinned=$2 expected actual answer rc
+    local url=$1 pinned=$2 expected actual rc
     if expected=$(official_sha256 "$url"); then
       [[ -z $pinned || $expected == "$pinned" ]] || die '官网摘要与内置值冲突，已停止安装。'
       echo '使用官方下载站的 SHA-256。'
@@ -493,10 +493,8 @@ history_flow() {
       return 0
     fi
     printf '下载地址：%s\n本地 SHA-256：%s\n' "$url" "$actual" >&2
-    echo '警告：未找到官方或内置校验值，无法核实安装包完整性。继续将运行未经校验的服务端。' >&2
-    [[ -t 0 && -t 2 ]] || die '非交互环境禁止跳过校验。'
-    read -rp '仅本次继续请输入 UNVERIFIED，回车取消 > ' answer || answer=''
-    [[ $answer == UNVERIFIED ]] || die '已取消，未安装下载包。'
+    echo '警告：未找到官方或内置 SHA-256 校验值，无法核实安装包完整性，将自动继续安装。' >&2
+    return 0
   }
 
   # 保留已核对的历史包摘要。未知版本不会沿用其他版本或架构的摘要。
