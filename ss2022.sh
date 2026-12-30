@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Version: 1.4.5 | Date: 2026-09-20
+# Version: 1.4.6 | Date: 2026-12-30
 set -Eeuo pipefail
 
 # One-click Shadowsocks 2022 installer for Linux.
 # Project: https://github.com/shadowsocks/shadowsocks-rust
 
 readonly APP="ss2022"
-readonly SCRIPT_VERSION="1.4.5"
+readonly SCRIPT_VERSION="1.4.6"
 readonly CONF_DIR="/etc/shadowsocks-rust"
 readonly CONF_FILE="${CONF_DIR}/config.json"
 readonly SERVICE_FILE="/etc/systemd/system/${APP}.service"
@@ -206,23 +206,34 @@ EOF
 }
 
 menu() {
+  local action command_name
   while true; do
-    printf '\n==== Shadowsocks 2022 管理菜单 v%s ====\n' "$SCRIPT_VERSION"
-    printf '1) 安装 / 重新安装\n2) 查看状态\n3) 重启服务\n4) 查看日志\n5) 显示节点配置 / 二维码\n6) 检查配置文件 / 删除配置\n7) 卸载\n8) 启用 / 更新中国大陆来源 IP 屏蔽（默认关闭，重启服务）\n9) 解除中国大陆来源 IP 屏蔽（重启服务）\n0) 退出\n\n'
-    prompt '请选择 [0-9]：' action
-    case "${action:-0}" in
-      1) install_server ;;
-      2) systemctl status "${APP}.service" --no-pager || true ;;
-      3) systemctl restart "${APP}.service" && log '服务已重启' || true ;;
-      4) journalctl -u "${APP}.service" -n 80 --no-pager || true ;;
-      5) show_node ;;
-      6) inspect_config ;;
-      7) uninstall_server; exit 0 ;;
-      8) install_tools; update_cn_acl ;;
-      9) unblock_cn ;;
-      0) exit 0 ;;
-      *) printf '无效选项\n' ;;
+    printf '\n%s\n' '======== SS2022 管理菜单 ========
+[ 1]  查看节点和二维码
+[ 2]  显示二维码
+[ 3]  查看服务状态
+[ 4]  启动服务
+[ 5]  停止服务
+[ 6]  重启服务
+[ 7]  查看日志
+[ 8]  安装或重新安装
+[ 9]  检查或删除配置
+[10]  启用或更新大陆来源 IP 屏蔽（重启服务）
+[11]  解除大陆来源 IP 屏蔽（重启服务）
+[12]  卸载
+[ 0]  退出'
+    prompt '请选择 > ' action
+    case "$action" in
+      1) command_name=show ;; 2) command_name=qr ;; 3) command_name=status ;;
+      4) command_name=start ;; 5) command_name=stop ;; 6) command_name=restart ;;
+      7) command_name=logs ;; 8) command_name=install ;; 9) command_name=config ;;
+      10) command_name=block-cn ;; 11) command_name=unblock-cn ;; 12) command_name=uninstall ;;
+      0) break ;; *) echo '无效选项'; continue ;;
     esac
+    set +e
+    (set -e; dispatch "$command_name")
+    set -e
+    if [[ $command_name == uninstall && ! -e $MANAGER ]]; then break; fi
   done
 }
 
@@ -230,6 +241,8 @@ usage() {
   cat <<EOF
 用法：
   ss2022                 打开管理菜单
+  ss2022 start|stop      启动或停止服务
+  ss2022 qr              显示链接和二维码
   ss2022 show            显示节点配置和二维码
   ss2022 status          查看服务状态
   ss2022 restart         重启服务
@@ -243,7 +256,7 @@ usage() {
   bash ss2022.sh update-manager  仅更新管理命令，不重装或重启服务
   ss2022 version         显示脚本版本
 
-每次执行 bash ss2022.sh 或 ss2022 install，都会自动清理旧安装并重新生成配置。
+重装需要确认，会重新生成配置。只更新菜单请使用 update-manager。
 安装默认不屏蔽中国大陆来源 IP。
 旧版安装可执行 bash ss2022.sh unblock-cn 解除屏蔽，无需重装或更换密码。
 仅在需要屏蔽时执行 ss2022 block-cn；启用后网段需手动执行 ss2022 update-cn 更新。
@@ -269,13 +282,11 @@ inspect_config() {
 }
 
 preflight_check() {
-  if [[ -e "$CONF_DIR" || -e "$BIN" || -e "$SERVICE_FILE" || -e "$MANAGER" ]]; then
-    log '检测到旧安装，将自动停止服务并清理全部旧配置、程序和服务文件'
-    systemctl disable --now "${APP}.service" 2>/dev/null || true
-    rm -f "$SERVICE_FILE" "$BIN" "$MANAGER"
-    rm -rf "$CONF_DIR"
-    systemctl daemon-reload
-    log '旧安装已清理，将重新生成节点配置'
+  local confirm
+  [[ ! -L $CONF_DIR && ! -L $MANAGER ]] || die '配置目录或命令为符号链接，已取消。'
+  if [[ -e "$CONF_DIR" || -e "$BIN" || -e "$SERVICE_FILE" ]]; then
+    prompt '重新安装会替换配置和密码，并重置访问规则。输入 REINSTALL 确认：' confirm
+    [[ $confirm == REINSTALL ]] || { log '已取消，旧配置未修改'; exit 0; }
   fi
 }
 
@@ -315,6 +326,9 @@ SS2022_NODE_PY
       *) host_value="$bind_value" ;;
     esac
   fi
+  if [[ -z "$host_value" && -t 0 ]]; then
+    prompt '无法自动获取地址，请输入公网 IP 或域名：' host_value
+  fi
   [[ -n "$host_value" ]] || die '无法获取公网地址，请指定：sudo env SS_HOST=服务器IP或域名 bash ss2022.sh show'
   uri_host="$host_value"
   if [[ "$uri_host" == *:* && "$uri_host" != \[*\] ]]; then
@@ -326,19 +340,23 @@ SS2022_NODE_PY
   userinfo="$(printf '%s' "${method_value}:${password_value}" | base64 | tr '+/' '-_' | tr -d '=\r\n')"
   node_name="$(get_node_name)"
   uri="ss://${userinfo}@${uri_host}:${port_value}#$(encode_node_name "$node_name")"
-  printf '\n===== SS2022 节点配置 =====\n'
-  printf '节点名称：%s\n' "$node_name"
-  printf '服务器：%s\n端口：%s\n加密：%s\n密码：%s\n\n节点导入链接（复制下一整行到“输入 SS URI”）：\n%s\n' "$host_value" "$port_value" "$method_value" "$password_value" "$uri"
-  # Quantumult X 原生配置使用原始 Base64 密钥，不使用 URI 的百分号编码。
-  # 逗号是字段分隔符；节点名称中的逗号和换行不能原样写入配置行。
-  qx_name="${node_name//,/，}"
-  qx_name="${qx_name//$'\r'/ }"
-  qx_name="${qx_name//$'\n'/ }"
-  printf '\nQuantumult X 配置（复制下一整行到配置文件的 [server_local] 下）：\n'
-  printf 'shadowsocks=%s:%s, method=%s, password=%s, fast-open=true, udp-relay=true, tag=%s\n' "$uri_host" "$port_value" "$method_value" "$password_value" "${qx_name:-SS2022}"
+  if [[ ${1:-} == qr ]]; then
+    printf '%s\n' "$uri"
+  else
+    printf '\n===== SS2022 节点配置 =====\n'
+    printf '节点名称：%s\n' "$node_name"
+    printf '服务器：%s\n端口：%s\n加密：%s\n密码：%s\n\n节点导入链接（复制下一整行到“输入 SS URI”）：\n%s\n' "$host_value" "$port_value" "$method_value" "$password_value" "$uri"
+    # Quantumult X 原生配置使用原始 Base64 密钥，不使用 URI 的百分号编码。
+    # 逗号是字段分隔符；节点名称中的逗号和换行不能原样写入配置行。
+    qx_name="${node_name//,/，}"
+    qx_name="${qx_name//$'\r'/ }"
+    qx_name="${qx_name//$'\n'/ }"
+    printf '\nQuantumult X 配置（复制下一整行到配置文件的 [server_local] 下）：\n'
+    printf 'shadowsocks=%s:%s, method=%s, password=%s, fast-open=true, udp-relay=true, tag=%s\n' "$uri_host" "$port_value" "$method_value" "$password_value" "${qx_name:-SS2022}"
+  fi
   if command -v qrencode >/dev/null 2>&1; then
     printf '\n节点导入二维码（与上方链接相同）：\n'
-    qrencode -t ANSIUTF8 "$uri"
+    printf '%s' "$uri" | qrencode -t ANSIUTF8 -m 4 || log '二维码生成失败，请复制链接'
   else
     log '未安装 qrencode，暂时无法输出二维码'
   fi
@@ -348,11 +366,9 @@ uninstall_server() {
   local confirm
   prompt '输入 DELETE 确认完整卸载：' confirm
   [[ "$confirm" == DELETE ]] || { log '已取消'; return; }
-  read -r -p '输入 DELETE 确认完整卸载：' confirm
-  [[ "$confirm" == DELETE ]] || { log '已取消'; return; }
   systemctl disable --now ss2022.service 2>/dev/null || true
-  rm -f /etc/systemd/system/ss2022.service /usr/local/bin/ssserver
-  rm -rf /etc/shadowsocks-rust
+  rm -f "$SERVICE_FILE" "$BIN" "$MANAGER"
+  rm -rf "$CONF_DIR"
   systemctl daemon-reload
   log '服务、程序和配置已删除'
 }
@@ -403,7 +419,6 @@ install_server() (
   log "即将安装 shadowsocks-rust：v${version}"
   [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'SS_VERSION 格式应为 1.25.0'
   preflight_check
-  install_manager_command
   install_tools
   [[ "$port" =~ ^[0-9]{1,5}$ ]] || die 'SS_PORT 必须是 1-65535 的端口'
   port="$((10#$port))"
@@ -449,7 +464,7 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-  backup_changes "$CONF_DIR" "$BIN" "$SERVICE_FILE"
+  backup_changes "$CONF_DIR" "$BIN" "$SERVICE_FILE" "$MANAGER"
   changed=1
   systemctl stop "${APP}.service" 2>/dev/null || true
   mkdir -p "$CONF_DIR"
@@ -461,6 +476,7 @@ EOF
   systemctl daemon-reload
   restart_and_check
   systemctl enable "${APP}.service"
+  install_manager_command
   committed=1
   log "安装完成：脚本 v${SCRIPT_VERSION} / shadowsocks-rust v${version}"
   log '未启用中国大陆来源 IP 屏蔽，允许大陆客户端连接'
@@ -481,13 +497,16 @@ dispatch() {
       fi
       ;;
     menu) menu ;;
-    show|qr) show_node ;;
+    show|qr|info) show_node "$command_name" ;;
+    start|stop) systemctl "$command_name" "${APP}.service" ;;
     status) systemctl status "${APP}.service" --no-pager ;;
     restart) systemctl restart "${APP}.service" && log '服务已重启' ;;
     logs) journalctl -u "${APP}.service" -n 80 --no-pager ;;
     config) inspect_config ;;
     install) install_server ;;
-    update-manager) install_manager_command ;;
+    update-manager)
+      if ! command -v qrencode >/dev/null; then install_tools; fi
+      install_manager_command ;;
     unblock-cn)
       unblock_cn
       install_manager_command
@@ -545,7 +564,7 @@ backup_changes() {
       cp -a "${change_paths[i]}" "${work}/backup/${i}"
     fi
   done
-  # 全新安装或清理旧安装后，服务文件尚未写入，无需查询旧状态。
+  # 全新安装时，服务文件尚未写入，无需查询旧状态。
   if [[ -f "$SERVICE_FILE" ]]; then
     if systemctl is-active --quiet "${APP}.service" 2>/dev/null; then was_active=1; fi
     if systemctl is-enabled --quiet "${APP}.service" 2>/dev/null; then was_enabled=1; fi
@@ -574,7 +593,7 @@ finish_changes() {
       log "恢复未完成，备份保留在：${work}/backup"
       return 1
     fi
-    log '已撤销本次更改；安装前已清理的旧配置不会恢复'
+    log '已撤销本次更改'
   fi
   rm -rf "$work"
   return "$result"

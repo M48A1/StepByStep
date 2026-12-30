@@ -1,6 +1,8 @@
 #!/bin/bash
 # Mita menu bash v1
 [ -n "$BASH_VERSION" ] || exec /bin/bash "$0" "$@"
+# 从内存生成常驻命令，兼容 bash <(curl ...)。
+mieru_main(){
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
 umask 077
@@ -211,7 +213,7 @@ apply(){
  fi
  save
  if [[ $mode == init ]];then systemctl "$auto" mita;fi
- echo '已保存。选择 2 查看密码。请检查云安全组。'
+ echo '已保存。选择 1 查看密码。请检查云安全组。'
  if [[ $fw == yes ]];then
  if has ufw && LC_ALL=C ufw status | grep -q '^Status: active';then
  while read -r rule;do ufw allow "$rule";done < <(jq -r '.[]|"\(.port)/\(.protocol|ascii_downcase)"' <<<"$bindings")
@@ -265,10 +267,8 @@ for account in config.get("users") or []:
     print("mierus://{}:{}@{}?{}".format(quote(name, safe=""), quote(password, safe=""), host, query))
 PY
  );then return 0;fi
- [[ -n $links ]] || return 0
- if ! has qrencode && yes '安装 qrencode 以在本机生成二维码？' y;then
-   (umask 022; apt-get update && apt-get install -y qrencode) || echo '安装失败，仍可复制链接'
- fi
+ [[ -n $links ]] || { echo '没有可导出的节点，请检查用户名及本机保存的密码。';return 0; }
+ if ! has qrencode;then echo '请安装 qrencode，当前仅输出链接';fi
  while IFS= read -r link;do
    printf '\nMieru 导入链接（含密码，请勿公开）\n%s\n' "$link"
    if has qrencode;then
@@ -281,7 +281,7 @@ action(){
  trap 'rm -rf -- "$tmp"' EXIT
  m=$(meta);fw=no
  case $1 in
- 1)
+ init)
  if has mita;then daemon;cfg=$(readcfg)
  jq -e '((.users|length)+(.portBindings|length))==0' <<<"$cfg" >/dev/null || die 已有配置，请使用修改菜单
  fi
@@ -291,31 +291,32 @@ action(){
  dns_policy
  if ! has mita;then yes 安装官方最新版？ y || exit 0;package;fi
  mode=init;apply;resolver
- if yes '显示导入链接和二维码（含密码）？';then show_qr;fi;;
- 2)
+ if [[ -t 1 ]];then show_qr;else echo '运行 mieru qr 查看二维码';fi;;
+ show)
  if [[ -f /etc/mieru-menu-resolv.conf ]];then cat /etc/mieru-menu-resolv.conf;fi
  jq '{node,host}' <<<"$m"
  cfg=
  if has mita && cfg=$(readcfg);then
    jq '{dns,portBindings,users:[.users[]?.name]}' <<<"$cfg"
  else cfg=;echo 无法读取实时配置，跳过二维码;fi
- if yes '显示本机保存的明文密码、导入链接和二维码？外部修改后可能过期';then
-   jq '.keys' <<<"$m"
-   if [[ -n $cfg ]];then show_qr;fi
- fi;;
- 3) label;save;;
- 4|5|6|7|8)
+ echo '密码取自本机记录，外部修改后可能过期。'
+ jq '.keys' <<<"$m"
+ if [[ -n $cfg ]];then show_qr;fi;;
+ qr) cfg=$(readcfg);show_qr;;
+ status) mita status;systemctl is-enabled mita || :;;
+ label) label;save;;
+ ports|password|add|remove)
  readcfg >"$tmp/old";cfg=$(cat "$tmp/old");mode=user
  jq '{dns,portBindings,users:[.users[].name]}' <<<"$cfg"
- if [[ $1 == 4 || $1 == 5 ]];then
+ if [[ $1 == ports ]];then
  ports;mode=net;cfg=$(jq --slurpfile b <(echo "$bindings") '.portBindings=$b[0]' <<<"$cfg")
  else
- if [[ $1 != 7 ]];then
+ if [[ $1 != add ]];then
  ask 现有用户名;old=$ans
  jq -e --arg n "$old" 'any(.users[];.name==$n)' <<<"$cfg" >/dev/null || die 用户不存在
  m=$(jq --arg n "$old" 'del(.keys[$n])' <<<"$m")
  fi
- if [[ $1 == 8 ]];then
+ if [[ $1 == remove ]];then
  cfg=$(jq --arg n "$old" 'del(.users[]|select(.name==$n))|if (.users|length)==0 then error("请保留一个用户") else . end' <<<"$cfg")
  else
  ask 用户名 "${old:-}";name=$ans;[[ -n $name ]] || die 用户名不能为空
@@ -325,21 +326,21 @@ action(){
  fi
  fi
  apply;;
- 9) daemon;if ! running;then mita start;fi;;
- 10) mita stop;;
- 11) daemon;if running;then mita stop;fi;mita start;;
- 12) journalctl -u mita -n 60 --no-pager;;
- 13) yes 更新服务端可能断开连接，继续？ || exit 0;package;;
- 14) printf '%s\n' '---- 开机自启 ----
+ start) daemon;if ! running;then mita start;fi;;
+ stop) mita stop;;
+ restart) daemon;if running;then mita stop;fi;mita start;;
+ logs) journalctl -u mita -n 60 --no-pager;;
+ update) yes 更新服务端可能断开连接，继续？ || exit 0;package;;
+ autostart) printf '%s\n' '---- 开机自启 ----
 [1]  启用自启
 [2]  禁用自启'
  ask '请选择' 1;case $ans in 1) systemctl enable mita;;2) systemctl disable mita;;esac;;
- 16) address;save; echo 已保存节点地址;;
- 17) readcfg >"$tmp/old";cfg=$(cat "$tmp/old");mode=net
+ ip) address;save; echo 已保存节点地址;;
+ dns) readcfg >"$tmp/old";cfg=$(cat "$tmp/old");mode=net
  dns_policy
  if [[ $cfg != "$(cat "$tmp/old")" ]];then apply;fi
  resolver;;
- 15) ask '卸载 Mita 和菜单，删除 menu.json、node.txt，保留防火墙规则。输入 DELETE 确认'
+ uninstall) ask '卸载 Mita 和菜单，删除 menu.json、node.txt，保留防火墙规则。输入 DELETE 确认'
  [[ $ans == DELETE ]] || exit 0
  if has mita;then dpkg --purge mita;fi
  if [[ $(readlink /usr/local/bin/mieru || :) == "$bin" ]];then rm /usr/local/bin/mieru;fi
@@ -409,49 +410,73 @@ install_menu(){
    cp -- "$bin" "$backup"
    echo "旧菜单已保留在 $backup"
  fi
- install -m700 "$0" "$bin"
+ local staged
+ staged=$(mktemp "$bin.tmp.XXXXXXXX")
+ if ! {
+   printf '#!/bin/bash\n# Mita menu bash v1\n'
+   declare -f mieru_main
+   printf '\nmieru_main "$@"\n'
+ } >"$staged" || ! bash -n "$staged" || ! chmod 700 "$staged" || ! mv -fT "$staged" "$bin";then
+   rm -f "$staged"
+   die 菜单安装失败
+ fi
 }
 main(){
  (( EUID == 0 )) || die 请使用root运行
  install -d -m700 "$dir"
  for tool in jq curl openssl python3 ss;do
- if ! has "$tool";then (umask 022; apt-get update;apt-get install -y jq curl openssl iproute2 python3 ca-certificates);break;fi
+ if ! has "$tool";then (umask 022; apt-get update;apt-get install -y jq curl openssl iproute2 python3 ca-certificates qrencode);break;fi
  done
- local first=no k
+ local first=no k rc
+ if ! has qrencode && [[ ! $0 -ef $bin ]];then
+   (umask 022; apt-get update && apt-get install -y qrencode) || echo '请安装 qrencode，当前仅输出链接'
+ fi
  if [[ ! $0 -ef $bin ]];then
  if [[ $# == 0 ]];then startup_cleanup;fi
  install_menu
- if ! has mieru && [[ ! -L /usr/local/bin/mieru ]];then ln -s "$bin" /usr/local/bin/mieru;fi
- echo '常驻命令 mieru-menu'
- if [[ /usr/local/bin/mieru -ef $bin ]];then echo '快捷命令 mieru';fi
+ if ! has mieru && [[ ! -e /usr/local/bin/mieru && ! -L /usr/local/bin/mieru ]];then ln -s "$bin" /usr/local/bin/mieru;fi
+ if [[ /usr/local/bin/mieru -ef $bin ]];then echo '管理命令：mieru'
+ else echo 'mieru 已被占用，请使用 mieru-menu';fi
+ if [[ ${1:-} == update-manager ]];then return 0;fi
  if has mita;then echo 检测到已有服务，保留配置;else first=yes;fi
  fi
- case ${1:-} in ip) action 16;return;; dns) action 17;return;; esac
+ case ${1:-} in
+   ip|dns|show|qr|status|start|stop|restart|logs) action "$1";return;;
+   info) action show;return;;
+   update-manager) return 0;;
+   ''|menu) ;;
+   *) die "未知命令：$1";;
+ esac
  while :;do
- if [[ $first == yes ]];then k=1;first=no
+ if [[ $first == yes ]];then k=init;first=no
  else
- echo '======== Mieru 管理 ========'
- if has mita;then dpkg-query -W mita || :;mita status || :;systemctl is-enabled mita || :;fi
- echo '[ 1]  安装或初始化
-[ 2]  查看节点、密码和二维码
-[ 3]  修改名称和地址
-[ 4]  设置端口和协议
-[ 5]  设置端口和协议（同 4）
-[ 6]  修改账号密码
-[ 7]  添加用户
-[ 8]  删除用户
-[ 9]  启动
-[10]  停止
-[11]  重启代理
-[12]  查看日志
-[13]  更新服务端
-[14]  开机自启
-[15]  卸载
+ printf '\n%s\n' '======== Mieru 管理菜单 ========
+[ 1]  查看节点和二维码
+[ 2]  显示二维码
+[ 3]  查看服务状态
+[ 4]  启动服务
+[ 5]  停止服务
+[ 6]  重启服务
+[ 7]  查看日志
+[ 8]  安装或初始化
+[ 9]  修改名称和地址
+[10]  设置端口和协议
+[11]  修改账号密码
+[12]  添加用户
+[13]  删除用户
+[14]  更新服务端
+[15]  设置开机自启
 [16]  检测公网 IP
 [17]  设置 DNS
+[18]  卸载
 [ 0]  退出'
- read -rp '选择 > ' k || break
- [[ $k != 0 ]] || break
+ read -rp '请选择 > ' k || break
+ case $k in
+  1) k=show;; 2) k=qr;; 3) k=status;; 4) k=start;; 5) k=stop;; 6) k=restart;; 7) k=logs;;
+  8) k=init;; 9) k=label;; 10) k=ports;; 11) k=password;; 12) k=add;; 13) k=remove;;
+  14) k=update;; 15) k=autostart;; 16) k=ip;; 17) k=dns;; 18) k=uninstall;;
+  0) break;; *) echo 无效选项;continue;;
+ esac
  fi
  set +e
  (set -e;action "$k")
@@ -462,3 +487,5 @@ main(){
  done
 }
 main "$@"
+}
+mieru_main "$@"

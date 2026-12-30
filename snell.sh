@@ -25,10 +25,12 @@ snell_main() {
     cat <<'HELP'
 安装：以 root 运行 bash snell.sh。发现旧文件时可选择保留，或删除后全新安装。
 节点名称：安装时输入，回车默认 SIN。也可通过 SNELL_NAME 指定。
-snell                 启动服务
+snell                 打开管理菜单
 snell menu            打开管理菜单
 snell start|stop|restart|status|logs
-snell info            查看 snell:// 节点和 Surge 配置（包含密钥）
+snell show            查看节点、Surge 配置和二维码（包含密钥）
+snell qr              显示节点链接和二维码
+bash snell.sh update-manager  仅更新管理命令
 snell update          重装或切换脚本支持的版本，保留配置
 snell uninstall       确认后删除本脚本安装的服务、配置和命令
 HELP
@@ -170,13 +172,13 @@ HELP
 
   dependencies() {
     local tool
-    for tool in curl unzip openssl ss sha256sum; do
+    for tool in curl unzip openssl ss sha256sum qrencode; do
       command -v "$tool" >/dev/null && continue
       if command -v apt-get >/dev/null; then
         apt-get update
-        apt-get install -y ca-certificates curl unzip openssl iproute2 coreutils
+        apt-get install -y ca-certificates curl unzip openssl iproute2 coreutils qrencode
       elif command -v dnf >/dev/null; then
-        dnf install -y ca-certificates curl unzip openssl iproute coreutils
+        dnf install -y ca-certificates curl unzip openssl iproute coreutils qrencode
       else
         die "请先安装 $tool 和 CA 证书。"
       fi
@@ -367,13 +369,34 @@ except ValueError:
     fi
   }
 
+  write_manager() {
+    {
+      printf '#!/usr/bin/env bash\n%s\n' "$marker"
+      declare -f snell_main
+      printf '\nsnell_main "$@"\n'
+    } > "$1"
+    bash -n "$1"
+  }
+
+  update_manager() (
+    local staged
+    if [[ -e $manager || -L $manager ]]; then known_manager || die '管理命令路径已被占用。'; fi
+    dependencies
+    staged=$(mktemp "$manager.XXXXXXXX")
+    trap 'rm -f "$staged"' EXIT
+    write_manager "$staged"
+    chmod 755 "$staged"
+    mv -fT "$staged" "$manager"
+    echo '管理命令已更新：snell'
+  )
+
   install_server() {
     local version=${SNELL_VERSION:-} port=${SNELL_PORT:-} path sockets default_version=5.0.1
     local name=${SNELL_NAME:-}
     local psk='' dns='' tfo=true ipv6=false obfs=off obfs_host='' preference=default mode=default
     check_paths
     if (( ! fresh )) && [[ $1 == install ]]; then
-      echo 'Snell 已安装，运行 snell menu 管理服务或 snell update 切换版本。'
+      echo 'Snell 已安装，运行 snell 管理服务或 snell update 切换版本。'
       return
     fi
     if (( ! fresh )); then default_version=$(installed_version); fi
@@ -437,13 +460,7 @@ except ValueError:
     else
       write_unit "$version"
     fi
-    # 将已加载的函数保存为独立命令，不重新读取已消费的 /dev/fd 管道。
-    {
-      printf '#!/usr/bin/env bash\n%s\n' "$marker"
-      declare -f snell_main
-      printf '\nsnell_main "$@"\n'
-    } > "$work/manager"
-    bash -n "$work/manager"
+    write_manager "$work/manager"
     mkdir "$work/backup"
     for path in "${files[@]}"; do
       if [[ -f $path ]]; then cp -p -- "$path" "$work/backup/"; fi
@@ -474,7 +491,7 @@ except ValueError:
     [[ -n $sockets ]] || die "未检测到 TCP 端口 ${port}。"
     replace_file "$work/manager" "$manager" 755
     changing=0
-    echo "Snell $version 已就绪，监听端口 ${port}。运行 snell info 查看节点，snell menu 打开菜单。"
+    echo "Snell $version 已就绪，监听端口 ${port}。运行 snell info 查看节点，snell 打开菜单。"
     # 自动化安装的标准输出可能写入日志，仅在终端自动显示密钥。
     if [[ -t 1 ]]; then show_node; fi
   }
@@ -535,7 +552,13 @@ except ValueError:
     version=$(installed_version)
     key=$(value psk)
     [[ -n $key && -n $listen && -n $version ]] || die '节点配置不完整，请检查服务配置。'
+    local uri
     host=$(node_host) || host=YOUR_SERVER_IP
+    if [[ $host == YOUR_SERVER_IP && -t 0 ]]; then
+      read -rp '未能确定公网地址，请输入 IP 或域名（回车跳过二维码）：' host || host=''
+      if [[ -n $host ]]; then host=$(SNELL_HOST="$host" node_host) || host=YOUR_SERVER_IP
+      else host=YOUR_SERVER_IP; fi
+    fi
     port=${listen##*:}
     if [[ -z $name && -f $name_file && ! -L $name_file ]]; then name=$(<"$name_file"); fi
     name=${name:-SIN}
@@ -574,14 +597,20 @@ except ValueError:
       fi
     fi
     query+="&reuse=$reuse&tfo=$tfo&ecn=true&udp-relay=true"
-    echo '以下两种格式包含相同的密钥，请勿公开。'
-    echo 'Snell 节点'
-    printf '%s = snell://%s@%s:%s?%s#%s, ip-version=%s, block-quic=true\n' \
-      "$name" "$(uri_encode "$key")" "$host" "$port" "$query" "$(uri_encode "$name")" "$family"
-    echo 'Surge [Proxy] 配置'
-    printf '%s = snell, %s, %s, psk=%s, version=%s%s\n' "$name" "$host" "$port" "$key" "${version%%.*}" "$extra"
+    uri="snell://$(uri_encode "$key")@$host:$port?$query#$(uri_encode "$name")"
+    echo '节点导入链接（含密钥，请勿公开）'
+    printf '%s\n' "$uri"
+    if [[ ${1:-} != qr ]]; then
+      echo 'Surge [Proxy] 配置（以下两种写法任选一种）'
+      printf '%s = snell, %s, %s, psk=%s, version=%s%s\n' "$name" "$host" "$port" "$key" "${version%%.*}" "$extra"
+      printf '%s = %s, ip-version=%s, block-quic=true\n' "$name" "$uri" "$family"
+    fi
     if [[ $host == YOUR_SERVER_IP ]]; then
-      echo '请将 YOUR_SERVER_IP 替换为服务器公网 IPv4 或域名。'
+      echo '未生成二维码，请指定地址后重试：SNELL_HOST=你的域名 snell qr'
+    elif command -v qrencode >/dev/null; then
+      printf '%s' "$uri" | qrencode -t ANSIUTF8 -m 4 || echo '二维码生成失败，请复制链接。'
+    else
+      echo '请安装 qrencode 后重试。'
     fi
   }
 
@@ -601,10 +630,10 @@ except ValueError:
   [[ $# -le 1 ]] || die '请运行 snell help 查看用法。'
   case $action in
     help|-h|--help) usage; return ;;
-    ''|install|menu|start|stop|restart|status|logs|info|update|uninstall) ;;
+    ''|install|menu|start|stop|restart|status|logs|info|show|qr|update-manager|update|uninstall) ;;
     *) usage >&2; exit 2 ;;
   esac
-  if [[ -z $action && ${0##*/} == snell ]]; then action=start; fi
+  if [[ -z $action && ${0##*/} == snell ]]; then action=menu; fi
   [[ $(uname -s) == Linux ]] || die '请在 Linux 服务器上运行。'
   if (( EUID != 0 )); then
     if [[ $0 == "$manager" ]] && command -v sudo >/dev/null; then exec sudo "$manager" "$@"; fi
@@ -627,26 +656,53 @@ except ValueError:
     if managed; then action=menu; else action=install; fi
   fi
   if [[ $action != install ]]; then managed || die '未找到由本脚本安装的 Snell 服务。'; fi
-  if [[ $action == menu ]]; then
-    printf 'Snell %s\n' "$(installed_version)"
-    systemctl is-active "$service" || true
-    echo '1) 启动  2) 停止  3) 重启  4) 状态  5) 日志  6) 查看节点  7) 更新或切换版本  8) 卸载  0) 退出'
-    read -rp '请选择：' choice || die '已取消。'
-    case $choice in
-      1) action=start ;; 2) action=stop ;; 3) action=restart ;; 4) action=status ;;
-      5) action=logs ;; 6) action=info ;; 7) action=update ;; 8) action=uninstall ;;
-      0) return ;; *) die '无效选项。' ;;
+  run_action() {
+    case $1 in
+      install|update) install_server "$1" ;;
+      update-manager) update_manager ;;
+      start|restart) start_service "$1" ;;
+      stop) systemctl stop "$service" ;;
+      status) systemctl status --no-pager "$service" ;;
+      logs)
+        flock -u 9
+        journalctl -u "$service" -n 100 "${2:--f}" ;;
+      info|show|qr) show_node "$1" ;;
+      uninstall) uninstall ;;
     esac
-  fi
-  case $action in
-    install|update) install_server "$action" ;;
-    start|restart) start_service "$action" ;;
-    stop) systemctl stop "$service" ;;
-    status) systemctl status --no-pager "$service" ;;
-    logs) flock -u 9; journalctl -u "$service" -n 100 -f ;;
-    info) show_node ;;
-    uninstall) uninstall ;;
-  esac
+  }
+  if [[ $action != menu ]]; then run_action "$action"; return; fi
+  # 等待输入时释放安装锁，每次操作单独加锁。
+  flock -u 9
+  while true; do
+    printf '\n%s\n' '======== Snell 管理菜单 ========
+[ 1]  查看节点和二维码
+[ 2]  显示二维码
+[ 3]  查看服务状态
+[ 4]  启动服务
+[ 5]  停止服务
+[ 6]  重启服务
+[ 7]  查看日志
+[ 8]  更新或切换版本
+[ 9]  卸载
+[ 0]  退出'
+    read -rp '请选择 > ' choice || break
+    case $choice in
+      1) action=show ;; 2) action=qr ;; 3) action=status ;;
+      4) action=start ;; 5) action=stop ;; 6) action=restart ;;
+      7) action=logs ;; 8) action=update ;; 9) action=uninstall ;;
+      0) break ;; *) echo '无效选项'; continue ;;
+    esac
+    set +e
+    (
+      set -e
+      exec 9>/run/snell-installer.lock
+      flock -n 9 || die '另一个 Snell 操作正在进行。'
+      managed || die '未找到 Snell 服务。'
+      run_action "$action" --no-pager
+    )
+    set -e
+    [[ -f $unit ]] || break
+  done
 }
 
 snell_main "$@"
